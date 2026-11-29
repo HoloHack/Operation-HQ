@@ -285,6 +285,7 @@ const Schedule = {
   _editingIndex: null,   // index of the block currently being edited in the editor, or null
   _highlightTimer: null,
   _planDraft: [],
+  _planDraftSummary: null,
 
   buildMasterV8Profile() {
     const profile = structuredClone(SCHEDULE_SEED_REGULAR);
@@ -315,7 +316,7 @@ const Schedule = {
   },
 
   async init() {
-    const s = await chrome.storage.local.get(["hq_schedule_profiles", "hq_active_schedule_profile", "hq_master_v8_activation_done", "hq_schedule_plan_undo_v1"]);
+    const s = await chrome.storage.local.get(["hq_schedule_profiles", "hq_active_schedule_profile", "hq_master_v8_activation_done", "hq_schedule_plan_undo_v1", "hq_schedule_plan_draft_v1", "hq_schedule_plan_summary_v1"]);
     this.profiles = s.hq_schedule_profiles || {};
 
     const shouldActivateMaster = !s.hq_master_v8_activation_done && (!s.hq_active_schedule_profile || s.hq_active_schedule_profile === "regular");
@@ -360,6 +361,8 @@ const Schedule = {
 
     this.renderProfileSelect();
     this.render();
+    this.restorePlanDraft(s);
+    if(this._planDraft.length || this._planDraftSummary)this.renderTaskPlan();
 
     // The "current block" highlight in Today view depends on the clock,
     // not on any stored data — refresh it every minute without a full
@@ -606,79 +609,60 @@ const Schedule = {
       if (draft.length >= 5) break;
     }
     this._planDraft = draft;
-    await chrome.storage.local.set({ hq_schedule_plan_draft_v1: draft });
+    this._planDraftSummary = null;
+    await chrome.storage.local.set({ hq_schedule_plan_draft_v1: draft, hq_schedule_plan_summary_v1:null });
     this.renderTaskPlan(date);
   },
 
   chapterValues(chapters) {
-    if (Array.isArray(chapters?.values) && chapters.values.length) {
-      return [...new Set(chapters.values.map(Number).filter(Number.isFinite))].slice(0, 31);
+    if(chapters==null)return [];
+    if (Array.isArray(chapters.values)) {
+      const values=[...new Set(chapters.values.map(Number))];
+      if(!values.length||values.length>31 || values.some(value=>!Number.isInteger(value)||value<1))throw new Error("Choose up to 31 positive whole chapter numbers.");
+      return values;
     }
-    if (!chapters || !Number.isFinite(Number(chapters.start)) || !Number.isFinite(Number(chapters.end))) return [];
+    if (!Number.isFinite(Number(chapters.start)) || !Number.isFinite(Number(chapters.end)))throw new Error("Choose up to 31 positive whole chapter numbers.");
     const start = Number(chapters.start);
     const end = Number(chapters.end);
-    if (end < start) return [];
-    return Array.from({ length:Math.min(31, end - start + 1) }, (_, index) => start + index);
+    if (!Number.isInteger(start)||!Number.isInteger(end)||start<1||end<start||end-start+1>31)throw new Error("Choose up to 31 positive whole chapter numbers.");
+    return Array.from({ length:end-start+1 }, (_, index) => start + index);
   },
 
-  async buildFocusedPlan({ title, subject, chapters, deadline, minutes = 25 } = {}) {
-    if (!this.active) throw new Error("Choose a timetable profile before building a focus plan.");
-    const cleanTitle = String(title || subject || "Focused study").replace(/\s+/g, " ").trim().slice(0, 160);
-    const safeMinutes = Math.max(10, Math.min(180, Math.round(Number(minutes) || 25)));
-    const start = new Date();
-    start.setHours(12, 0, 0, 0);
-    const finalDate = /^\d{4}-\d{2}-\d{2}$/.test(String(deadline || "")) ? new Date(`${deadline}T12:00:00`) : new Date(start);
-    if (Number.isNaN(finalDate.getTime()) || finalDate < start) throw new Error("Choose a deadline from today onward.");
-    const last = new Date(Math.min(finalDate.getTime(), start.getTime() + 21 * 86400000));
-    const chapterValues = this.chapterValues(chapters);
-    const chapterUnits = chapterValues.map(chapter => `${subject || "Study"} · Chapter ${chapter}`);
-    const matchingTasks = (typeof Tasks !== "undefined" ? Tasks.data : [])
-      .filter(task => !task.done && new RegExp(String(subject || "study").replace(/[^a-z0-9]+/gi, "|"), "i").test(`${task.text || ""} ${task.venture || ""}`))
-      .slice(0, 8)
-      .map(task => ({ label:task.text, taskId:task.id, priority:task.priority || "normal" }));
-    const units = chapterUnits.length
-      ? chapterUnits.map(label => ({ label, taskId:null, priority:"high" }))
-      : matchingTasks.length
-        ? matchingTasks
-        : Array.from({ length:6 }, (_, index) => ({ label:`${cleanTitle} · session ${index + 1}`, taskId:null, priority:"high" }));
-    const draft = [];
-    let unitIndex = 0;
-    for (let date = new Date(start); date <= last && draft.length < 10 && unitIndex < units.length; date = new Date(date.getFullYear(), date.getMonth(), date.getDate() + 1, 12)) {
-      const dayKey = SCHEDULE_DAY_KEYS[date.getDay()];
-      const isToday = hqLocalDateKey(date) === hqLocalDateKey();
-      const nowMinutes = new Date().getHours() * 60 + new Date().getMinutes();
-      const phase = this.activePhase(this.active, date);
-      const slots = this.blocksFor(this.active, dayKey, date)
-        .filter(block => this.isFlexibleBlock(block) && (!isToday || this.toMinutes(block.e) > nowMinutes + 10))
-        .map(block => ({ ...block, availableStart:isToday ? Math.max(this.toMinutes(block.s), nowMinutes + 5) : this.toMinutes(block.s), end:this.toMinutes(block.e) }))
-        .filter(block => block.end - block.availableStart >= 10);
-      for (const slot of slots) {
-        if (unitIndex >= units.length || draft.length >= 10) break;
-        const unit = units[unitIndex++];
-        const duration = Math.min(safeMinutes, slot.end - slot.availableStart);
-        draft.push({
-          id:crypto.randomUUID(), taskId:unit.taskId, text:unit.label, venture:subject || "Study", priority:unit.priority,
-          dateKey:hqLocalDateKey(date), s:this.fromMinutes(slot.availableStart), e:this.fromMinutes(slot.availableStart + duration),
-          slot:slot.t,
-          reason:[`Nexus focus: ${cleanTitle}`, phase?.label, `deadline ${deadline}`].filter(Boolean).join(" · "),
-        });
-      }
-    }
-    this._planDraft = draft;
-    await chrome.storage.local.set({ hq_schedule_plan_draft_v1:draft });
-    this.renderTaskPlan(start);
-    Wallpaper?.toast?.(draft.length ? `${draft.length} timetable block${draft.length === 1 ? "" : "s"} drafted. Open Schedule to review before applying.` : "No flexible timetable blocks were available before that deadline.");
-    return draft;
+  restorePlanDraft(saved) {
+    const draft=saved.hq_schedule_plan_draft_v1,summary=saved.hq_schedule_plan_summary_v1;
+    const dateValid=value=>typeof value==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(value)&&Number.isFinite(new Date(`${value}T12:00:00`).getTime())&&hqLocalDateKey(new Date(`${value}T12:00:00`))===value;
+    const timeValid=value=>typeof value==='string'&&/^([01]\d|2[0-3]):[0-5]\d$/.test(value);
+    const valid=Array.isArray(draft)&&draft.length<=10&&draft.every(item=>item&&typeof item.text==='string'&&item.text.length<=500&&dateValid(item.dateKey)&&timeValid(item.s)&&timeValid(item.e)&&this.toMinutes(item.s)<this.toMinutes(item.e));
+    const matching=valid&&summary?.version===1&&summary.kind==='focused'&&summary.profileId===this.activeId&&dateValid(summary.deadline)&&dateValid(summary.through)&&Number.isInteger(summary.sessionMinutes)&&summary.sessionMinutes>=10&&summary.sessionMinutes<=180&&Number.isInteger(summary.requested)&&summary.requested>=0&&summary.requested<=31&&summary.scheduled===draft.length&&draft.every(item=>this.toMinutes(item.e)-this.toMinutes(item.s)===summary.sessionMinutes)&&Array.isArray(summary.unscheduled)&&summary.unscheduled.length===summary.requested-summary.scheduled&&summary.unscheduled.every(item=>item&&typeof item.label==='string'&&item.label.length<=500&&item.minutes===summary.sessionMinutes);
+    this._planDraft=matching?draft:[];
+    this._planDraftSummary=matching?summary:null;
+  },
+
+  focusedPlanSummaryText() {
+    const summary=this._planDraftSummary;
+    if(!summary)return '';
+    return `${summary.scheduled}/${summary.requested} requested sessions drafted at ${summary.sessionMinutes} minutes each; ${summary.unscheduled.length} unscheduled (${summary.unscheduled.reduce((sum,item)=>sum+item.minutes,0)} minutes). Timetable capacity only; calendar conflicts not yet checked. ${summary.horizonLimited?'Preview limited to 21 days ahead. ':''}At most 10 blocks per preview.`;
+  },
+
+  focusPlanMessage() { return this.focusedPlanSummaryText(); },
+
+  async buildFocusedPlan(options = {}) {
+    await ScriptLoader.load("js/focused-planning.js");
+    return HQFocusedPlanning.build.call(this, options);
   },
 
   renderTaskPlan(date = this._planDraft[0]?.dateKey ? new Date(`${this._planDraft[0].dateKey}T12:00:00`) : new Date()) {
     const panel = document.getElementById("schedule-smart-plan");
     const list = document.getElementById("schedule-smart-plan-preview");
+    const summaryText=this.focusedPlanSummaryText();
+    const remaining=this._planDraftSummary?.unscheduled||[];
+    const warning=summaryText?`<li class="empty-state">${escapeHtml(summaryText)}</li>`:'';
+    const unscheduled=remaining.map(item=>`<li><div><strong>Unscheduled: ${escapeHtml(item.label)}</strong><small>${escapeHtml(String(item.minutes))} minutes still required; no complete session fits this preview.</small></div></li>`).join('');
     panel.classList.remove("hidden");
     if (!this._planDraft.length) {
-      list.innerHTML = '<li class="empty-state">No safe fit found. Add open tasks with estimates or free a flexible timetable block.</li>';
+      list.innerHTML = warning+unscheduled+'<li class="empty-state">No whole session fits. Free a timetable block or review your requested duration.</li>';
       document.getElementById("schedule-apply-plan-btn").disabled = true;
-      document.getElementById("schedule-plan-capacity").textContent = "0 blocks proposed";
+      document.getElementById("schedule-plan-capacity").textContent = summaryText||"0 blocks proposed";
       return;
     }
     document.getElementById("schedule-apply-plan-btn").disabled = false;
@@ -687,8 +671,8 @@ const Schedule = {
     const span = dates.length === 1
       ? this.fromPlanDate(dates[0])
       : `${this.fromPlanDate(dates[0])} → ${this.fromPlanDate(dates.at(-1))}`;
-    document.getElementById("schedule-plan-capacity").textContent = `${span} · ${total} min · ${this._planDraft.length} blocks`;
-    list.innerHTML = this._planDraft.map(item => `<li><span><b>${escapeHtml(this.fromPlanDate(item.dateKey))}</b>${escapeHtml(item.s)}–${escapeHtml(item.e)}</span><div><strong>${escapeHtml(item.text)}</strong><small>${escapeHtml(item.slot)} · ${escapeHtml(item.reason)}</small></div></li>`).join("");
+    document.getElementById("schedule-plan-capacity").textContent = `${span} · ${total} min · ${this._planDraft.length} blocks${summaryText?' · '+summaryText:''}`;
+    list.innerHTML = warning+this._planDraft.map(item => `<li><span><b>${escapeHtml(this.fromPlanDate(item.dateKey))}</b>${escapeHtml(item.s)}–${escapeHtml(item.e)}</span><div><strong>${escapeHtml(item.text)}</strong><small>${escapeHtml(item.slot)} · ${escapeHtml(item.reason)}</small></div></li>`).join("")+unscheduled;
   },
 
   fromPlanDate(dateKey) {
@@ -697,8 +681,9 @@ const Schedule = {
   },
 
   async dismissTaskPlan() {
+    await chrome.storage.local.remove(["hq_schedule_plan_draft_v1","hq_schedule_plan_summary_v1"]);
     this._planDraft = [];
-    await chrome.storage.local.remove("hq_schedule_plan_draft_v1");
+    this._planDraftSummary = null;
     document.getElementById("schedule-smart-plan").classList.add("hidden");
   },
 

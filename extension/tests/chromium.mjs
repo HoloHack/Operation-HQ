@@ -478,6 +478,38 @@ try{
      if(originalViewport)await page.setViewportSize(originalViewport);
    }
  });
+ await check('Focused Maths preview preserves exact sessions and shows insufficient capacity without calendar writes',async()=>{
+   const keys=['hq_schedule_plan_draft_v1','hq_schedule_plan_summary_v1'];
+   const saved=await worker.evaluate(keys=>chrome.storage.local.get(keys),keys);
+   const fresh=await context.newPage();
+   try{
+     await fresh.setViewportSize({width:320,height:960});await fresh.emulateMedia({reducedMotion:'reduce'});
+     await fresh.goto(base+'newtab.html');await fresh.waitForFunction(()=>document.body?.classList.contains('app-ready'));
+     await fresh.evaluate(()=>HQPanels.open('schedule-flyout'));
+     const evidence=await fresh.evaluate(async()=>{
+       const calKeys=['hq_calendar_events','hq_calendar_details_v2','hq_calendar_revision_v1'];
+       const before=JSON.stringify(await chrome.storage.local.get(calKeys));
+       const tomorrow=new Date();tomorrow.setDate(tomorrow.getDate()+1);const deadline=hqLocalDateKey(tomorrow);
+       const days=Object.fromEntries(['sun','mon','tue','wed','thu','fri','sat'].map(day=>[day,[]]));
+       const day=['sun','mon','tue','wed','thu','fri','sat'][tomorrow.getDay()];days[day]=[{s:'16:00',e:'18:00',t:'Flex study'}];
+       Schedule.profiles.synthetic_math={name:'Synthetic Maths',days};Schedule.activeId='synthetic_math';
+       const args={title:'Synthetic Maths',subject:'Maths',chapters:{values:[5,7,8,10]},deadline,minutes:25};
+       const full=await Schedule.buildFocusedPlan(args);
+       const durations=full.map(item=>Schedule.toMinutes(item.e)-Schedule.toMinutes(item.s));
+       const fullMessage=Schedule.focusPlanMessage();
+       days[day]=[{s:'16:00',e:'16:10',t:'Flex study'}];await Schedule.buildFocusedPlan({...args,minutes:60});
+       return {chapters:full.map(item=>item.text),durations,fullMessage,remaining:Schedule._planDraftSummary.unscheduled.length,preview:document.getElementById('schedule-smart-plan-preview').textContent,disabled:document.getElementById('schedule-apply-plan-btn').disabled,calendarUnchanged:before===JSON.stringify(await chrome.storage.local.get(calKeys))};
+     });
+     assert.deepEqual(evidence.chapters,['Maths · Chapter 5','Maths · Chapter 7','Maths · Chapter 8','Maths · Chapter 10']);assert.deepEqual(evidence.durations,[25,25,25,25]);
+     assert.match(evidence.fullMessage,/4\/4/);assert.equal(evidence.remaining,4);assert.equal(evidence.disabled,true);assert.equal(evidence.calendarUnchanged,true);
+     assert.match(evidence.preview,/240.*minutes/);assert.match(evidence.preview,/calendar conflicts not yet checked/);
+     assert.equal(await fresh.locator('#schedule-smart-plan').isVisible(),true);
+     await fresh.locator('#schedule-flyout .flyout-close').click();
+     return {...evidence,scope:'Synthetic timetable-only draft; no Apply, no live calendar/provider, not complete rescheduling acceptance.'};
+   }finally{
+     await fresh.close();await worker.evaluate(async({keys,saved})=>{for(const key of keys)if(Object.hasOwn(saved,key))await chrome.storage.local.set({[key]:saved[key]});else await chrome.storage.local.remove(key);},{keys,saved});await page.bringToFront();
+   }
+ });
  await check('Final process memory is recorded after every journey and test cleanup',async()=>{
    await page.evaluate(()=>HQPanels.close());
    if(await page.locator('#close-settings').isVisible())await page.locator('#close-settings').click();
