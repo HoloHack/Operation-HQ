@@ -1,6 +1,86 @@
-// Loaded only for an explicit focused-plan request, never during new-tab boot.
+// Loaded for plan generation or a saved focused preview; not empty boot.
 const HQFocusedPlanning = {
-  slots(date, isToday, nowMinutes) {
+  // Existing ordinary planner behavior; focused conflict guards are separate.
+  async buildLegacy() {
+    if (!this.active) return;
+    const date = this.planningDate();
+    const dayKey = SCHEDULE_DAY_KEYS[date.getDay()];
+    const today = hqLocalDateKey(date) === hqLocalDateKey();
+    const nowMinutes = new Date().getHours() * 60 + new Date().getMinutes();
+    const phase = this.activePhase(this.active, date);
+    const slots = this.blocksFor(this.active, dayKey, date)
+      .filter(block => this.isFlexibleBlock(block) && (!today || this.toMinutes(block.e) > nowMinutes + 10))
+      .map(block => ({ ...block, availableStart: today ? Math.max(this.toMinutes(block.s), nowMinutes + 5) : this.toMinutes(block.s), end: this.toMinutes(block.e) }))
+      .filter(block => block.end - block.availableStart >= 10);
+    const tasks = Tasks.data.filter(task => !task.done).sort((a, b) => this.priorityScore(b, phase) - this.priorityScore(a, phase));
+    const draft = [];
+    for (const slot of slots) {
+      const task = tasks.find(candidate => !draft.some(entry => entry.taskId === candidate.id));
+      if (!task) break;
+      const duration = Math.min(Math.max(10, Number(task.estMinutes) || 25), slot.end - slot.availableStart);
+      draft.push({
+        id: crypto.randomUUID(), taskId: task.id, text: task.text,
+        venture: task.venture || "Task", priority: task.priority || "normal",
+        dateKey: hqLocalDateKey(date), s: this.fromMinutes(slot.availableStart), e: this.fromMinutes(slot.availableStart + duration),
+        slot: slot.t, reason: `${task.priority ? `${task.priority} priority · ` : ""}${phase ? phase.label : "active timetable"}`,
+      });
+      if (draft.length >= 5) break;
+    }
+    this._planDraft = draft;
+    this._planDraftSummary = null;
+    await chrome.storage.local.set({ hq_schedule_plan_draft_v1: draft, hq_schedule_plan_summary_v1:null });
+    this.renderTaskPlan(date);
+  },
+
+  chapters(chapters) {
+    if(chapters==null)return [];
+    if(Array.isArray(chapters.values)){
+      const values=[...new Set(chapters.values.map(Number))];
+      if(!values.length||values.length>31||values.some(value=>!Number.isInteger(value)||value<1))throw new Error('Choose up to 31 positive whole chapter numbers.');
+      return values;
+    }
+    const start=Number(chapters.start),end=Number(chapters.end);
+    if(!Number.isInteger(start)||!Number.isInteger(end)||start<1||end<start||end-start+1>31)throw new Error('Choose up to 31 positive whole chapter numbers.');
+    return Array.from({length:end-start+1},(_,index)=>start+index);
+  },
+  summary() {
+    const summary=this._planDraftSummary;
+    if(!summary)return '';
+    return `${summary.scheduled}/${summary.requested} requested sessions drafted at ${summary.sessionMinutes} minutes each; ${summary.unscheduled.length} unscheduled (${summary.unscheduled.reduce((sum,item)=>sum+item.minutes,0)} minutes). Calendar commitments checked at preview; Apply rejects a changed calendar. Unknown legacy durations block their entire day. ${summary.horizonLimited?'Preview limited to 21 days ahead. ':''}At most 10 blocks per preview.`;
+  },
+  dateValid(value) { return typeof value==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(value)&&Number.isFinite(new Date(`${value}T12:00:00`).getTime())&&hqLocalDateKey(new Date(`${value}T12:00:00`))===value; },
+  timeValid(value) { return typeof value==='string'&&/^([01]\d|2[0-3]):[0-5]\d$/.test(value); },
+  restore(saved) {
+    const draft=saved.hq_schedule_plan_draft_v1,summary=saved.hq_schedule_plan_summary_v1;
+    const valid=Array.isArray(draft)&&draft.length<=10&&draft.every(item=>item&&typeof item.text==='string'&&item.text.length<=450&&HQFocusedPlanning.dateValid(item.dateKey)&&HQFocusedPlanning.timeValid(item.s)&&HQFocusedPlanning.timeValid(item.e)&&this.toMinutes(item.s)<this.toMinutes(item.e));
+    const matching=valid&&summary?.version===2&&summary.kind==='focused'&&summary.profileId===this.activeId&&summary.profileBasis===JSON.stringify(this.active)&&Number.isInteger(summary.calendarRevision)&&summary.calendarRevision>=0&&HQFocusedPlanning.dateValid(summary.deadline)&&HQFocusedPlanning.dateValid(summary.through)&&Number.isInteger(summary.sessionMinutes)&&summary.sessionMinutes>=10&&summary.sessionMinutes<=180&&Number.isInteger(summary.requested)&&summary.requested>=0&&summary.requested<=31&&summary.scheduled===draft.length&&draft.every(item=>item.dateKey<=summary.deadline&&this.toMinutes(item.e)-this.toMinutes(item.s)===summary.sessionMinutes)&&Array.isArray(summary.unscheduled)&&summary.unscheduled.length===summary.requested-summary.scheduled&&summary.unscheduled.every(item=>item&&typeof item.label==='string'&&item.label.length<=450&&item.minutes===summary.sessionMinutes);
+    this._planDraft=matching?draft:[];this._planDraftSummary=matching?summary:null;
+  },
+  calendarBusy(state) {
+    if(!state||!Number.isInteger(state.revision)||state.revision<0||!state.events||!state.details)throw new Error('Calendar snapshot is unavailable. Nothing was planned.');
+    const busy={},known=new Map(),add=(date,start,end)=>{(busy[date]||=[]).push({start,end});};
+    for(const event of Object.values(state.details)){
+      if(!event||!Array.isArray(event.occurrences))throw new Error('Calendar event details need review before planning.');
+      for(const occurrence of event.occurrences){
+        if(!HQFocusedPlanning.dateValid(occurrence?.dateKey)||typeof occurrence.text!=='string')throw new Error('Calendar occurrence needs review before planning.');
+        const key=JSON.stringify([occurrence.dateKey,occurrence.text]);known.set(key,(known.get(key)||0)+1);
+        if(event.allDay)add(occurrence.dateKey,0,1440);
+        else if(HQFocusedPlanning.timeValid(event.start)&&HQFocusedPlanning.timeValid(event.end)&&event.end>event.start)add(occurrence.dateKey,Number(event.start.slice(0,2))*60+Number(event.start.slice(3)),Number(event.end.slice(0,2))*60+Number(event.end.slice(3)));
+        else throw new Error('Calendar event time is invalid. Review it before planning.');
+      }
+    }
+    for(const [date,values]of Object.entries(state.events)){
+      if(!HQFocusedPlanning.dateValid(date)||!Array.isArray(values))throw new Error('Calendar entries need review before planning.');
+      for(const text of values){
+        const key=JSON.stringify([date,text]);if(known.get(key)>0){known.set(key,known.get(key)-1);continue;}
+        const match=typeof text==='string'&&/^HQ plan (\d{2}:\d{2})–(\d{2}:\d{2}): .+$/.exec(text);
+        if(match&&HQFocusedPlanning.timeValid(match[1])&&HQFocusedPlanning.timeValid(match[2])&&match[2]>match[1])add(date,Number(match[1].slice(0,2))*60+Number(match[1].slice(3)),Number(match[2].slice(0,2))*60+Number(match[2].slice(3)));
+        else add(date,0,1440); // Legacy text cannot safely reveal its duration.
+      }
+    }
+    return busy;
+  },
+  slots(date, isToday, nowMinutes, calendarBusy=[]) {
     const blocks=this.blocksFor(this.active,SCHEDULE_DAY_KEYS[date.getDay()],date);
     const timeValid=value=>typeof value==='string'&&/^([01]\d|2[0-3]):[0-5]\d$/.test(value);
     if(!Array.isArray(blocks)||blocks.some(block=>!block||!timeValid(block.s)||!timeValid(block.e)||this.toMinutes(block.e)<=this.toMinutes(block.s)))throw new Error("The timetable has an invalid time block. Use HH:mm from 00:00 to 23:59 with an end after its start.");
@@ -12,7 +92,7 @@ const HQFocusedPlanning = {
       else merged.push({...block});
     }
     let free=merged;
-    for(const busy of intervals.filter(block=>!this.isFlexibleBlock(block))){
+    for(const busy of [...intervals.filter(block=>!this.isFlexibleBlock(block)),...calendarBusy]){
       free=free.flatMap(slot=>busy.end<=slot.start||busy.start>=slot.end?[slot]:[
         ...(slot.start<busy.start?[{...slot,end:busy.start}]:[]),
         ...(busy.end<slot.end?[{...slot,start:busy.end}]:[]),
@@ -33,6 +113,9 @@ const HQFocusedPlanning = {
     const horizon=new Date(start.getFullYear(),start.getMonth(),start.getDate()+21,12);
     const last = new Date(Math.min(finalDate.getTime(), horizon.getTime()));
     const chapterValues = this.chapterValues(chapters);
+    const profileId=this.activeId,profileBasis=JSON.stringify(this.active);
+    const calendar=await CalendarRepository.readState(),busy=HQFocusedPlanning.calendarBusy(calendar);
+    if(this.activeId!==profileId||JSON.stringify(this.active)!==profileBasis)throw new Error('Timetable changed. Generate another preview.');
     const chapterUnits = chapterValues.map(chapter => `${subject || "Study"} · Chapter ${chapter}`);
     const matchingTasks = (typeof Tasks !== "undefined" ? Tasks.data : [])
       .filter(task => !task.done && new RegExp(String(subject || "study").replace(/[^a-z0-9]+/gi, "|"), "i").test(`${task.text || ""} ${task.venture || ""}`))
@@ -43,6 +126,7 @@ const HQFocusedPlanning = {
       : matchingTasks.length
         ? matchingTasks
         : Array.from({ length:6 }, (_, index) => ({ label:`${cleanTitle} · session ${index + 1}`, taskId:null, priority:"high" }));
+    if(units.some(unit=>typeof unit.label!=='string'||unit.label.length>450))throw new Error('Study labels must be at most 450 characters; nothing was truncated.');
     const draft = [];
     let unitIndex = 0;
     for (let date = new Date(start); date <= last && draft.length < 10 && unitIndex < units.length; date = new Date(date.getFullYear(), date.getMonth(), date.getDate() + 1, 12)) {
@@ -50,7 +134,7 @@ const HQFocusedPlanning = {
       const isToday = hqLocalDateKey(date) === hqLocalDateKey();
       const nowMinutes = new Date().getHours() * 60 + new Date().getMinutes();
       const phase = this.activePhase(this.active, date);
-      const slots = HQFocusedPlanning.slots.call(this,date,isToday,nowMinutes);
+      const slots = HQFocusedPlanning.slots.call(this,date,isToday,nowMinutes,busy[hqLocalDateKey(date)]||[]);
       for (const slot of slots) {
         let cursor=slot.availableStart;
         while(unitIndex<units.length && draft.length<10 && cursor+safeMinutes<=slot.end){
@@ -65,13 +149,30 @@ const HQFocusedPlanning = {
         }
       }
     }
-    const summary={version:1,kind:'focused',profileId:this.activeId,requested:units.length,scheduled:draft.length,sessionMinutes:safeMinutes,deadline,through:hqLocalDateKey(last),horizonLimited:finalDate>horizon,unscheduled:units.slice(unitIndex).map(unit=>({label:unit.label,minutes:safeMinutes}))};
+    const summary={version:2,kind:'focused',profileId,profileBasis,calendarRevision:calendar.revision,requested:units.length,scheduled:draft.length,sessionMinutes:safeMinutes,deadline,through:hqLocalDateKey(last),horizonLimited:finalDate>horizon,unscheduled:units.slice(unitIndex).map(unit=>({label:unit.label,minutes:safeMinutes}))};
+    if(this.activeId!==profileId||JSON.stringify(this.active)!==profileBasis)throw new Error('Timetable changed. Generate another preview.');
     await chrome.storage.local.set({ hq_schedule_plan_draft_v1:draft, hq_schedule_plan_summary_v1:summary });
     this._planDraft = draft;
     this._planDraftSummary=summary;
     this.renderTaskPlan(start);
     Wallpaper?.toast?.(this.focusedPlanSummaryText());
     return draft;
+  },
+
+  async apply() {
+    const summary=this._planDraftSummary,draft=this._planDraft;
+    if(summary?.version!==2||!Number.isInteger(summary.calendarRevision)||summary.calendarRevision<0)throw new Error('Rebuild this older preview before applying.');
+    if(summary.profileId!==this.activeId||summary.profileBasis!==JSON.stringify(this.active))throw new Error('Timetable changed. Generate another preview.');
+    const stored=await chrome.storage.local.get(['hq_schedule_profiles','hq_active_schedule_profile']);
+    if(stored.hq_active_schedule_profile!==summary.profileId||JSON.stringify(stored.hq_schedule_profiles?.[summary.profileId])!==summary.profileBasis)throw new Error('Saved timetable changed. Generate another preview.');
+    const now=new Date(),today=hqLocalDateKey(now),minute=now.getHours()*60+now.getMinutes();
+    if(draft.some(item=>!HQFocusedPlanning.dateValid(item.dateKey)||item.dateKey<today||(item.dateKey===today&&this.toMinutes(item.s)<=minute)))throw new Error('A proposed session has already started. Generate another preview.');
+    const calendar=await CalendarRepository.readState();
+    if(calendar.revision!==summary.calendarRevision)throw new Error('Calendar changed. Generate another preview.');
+    if(summary.profileId!==this.activeId||summary.profileBasis!==JSON.stringify(this.active))throw new Error('Timetable changed. Generate another preview.');
+    if(this._planDraft!==draft||this._planDraftSummary!==summary)throw new Error('Preview changed. Review it again before applying.');
+    const entries=draft.map(item=>({type:'addLegacy',dateKey:item.dateKey,text:`HQ plan ${item.s}–${item.e}: ${item.text}`,dedupe:true}));
+    return CalendarRepository.transaction([{type:'assertRevision',revision:summary.calendarRevision},...entries,{type:'recordScheduleUndo'}]);
   },
 
 };

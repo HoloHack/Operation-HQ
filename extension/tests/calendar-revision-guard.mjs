@@ -1,0 +1,131 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import vm from 'node:vm';
+import {readFileSync} from 'node:fs';
+import {webcrypto} from 'node:crypto';
+const source=readFileSync(new URL('../js/calendar-repository.js',import.meta.url),'utf8');
+function fixture(){
+  const data={},writes=[],hooks={write:async()=>{}};
+  const context=vm.createContext({structuredClone,crypto:webcrypto,Date,chrome:{storage:{local:{async get(keys){return Object.fromEntries(keys.map(key=>[key,structuredClone(data[key])]));},async set(values){await hooks.write(values);writes.push(structuredClone(values));Object.assign(data,structuredClone(values));}}}}});
+  vm.runInContext(source,context);const repo=vm.runInContext('CalendarRepository',context);
+  return {repo,data,writes,hooks};
+}
+const add=(text,id=text)=>({type:'addLegacy',dateKey:'2026-11-30',text,id});
+const guard=revision=>({type:'assertRevision',revision});
+
+test('guard is checked in the authoritative queue so only one same-revision writer succeeds',async()=>{
+  const f=fixture();
+  const results=await Promise.allSettled([f.repo.transaction([guard(0),add('First')]),f.repo.transaction([guard(0),add('Second')])]);
+  assert.equal(results.filter(result=>result.status==='fulfilled').length,1);
+  assert.equal(results.filter(result=>result.status==='rejected').length,1);
+  assert.match(results.find(result=>result.status==='rejected').reason.message,/changed after preview/);
+  assert.deepEqual(f.data.hq_calendar_events,{'2026-11-30':['First']});assert.equal(f.data.hq_calendar_revision_v1,1);assert.equal(f.writes.length,1);
+});
+
+test('a queued unrelated event invalidates an older preview without erasing that event',async()=>{
+  const f=fixture();await f.repo.transaction([add('Original')]);
+  const revision=(await f.repo.readState()).revision;
+  const other=f.repo.transaction([add('New appointment')]);
+  const stale=f.repo.transaction([guard(revision),add('Old preview')]);
+  await other;const before=structuredClone(f.data);await assert.rejects(stale,/changed after preview/);assert.deepEqual(f.data,before);assert.equal(f.writes.length,2);
+});
+
+test('missing, malformed, negative, fractional, unsafe and stale revisions make zero writes',async()=>{
+  for(const revision of [undefined,null,'0',-1,0.5,NaN,Infinity,Number.MAX_SAFE_INTEGER+1,1]){
+    const f=fixture();const before=structuredClone(f.data);
+    await assert.rejects(f.repo.transaction([guard(revision),add('Not applied')]),/changed after preview/);
+    assert.deepEqual(f.data,before);assert.equal(f.writes.length,0);
+  }
+});
+
+test('guard-only checks do not persist, increment revision or create undo',async()=>{
+  const f=fixture();const result=await f.repo.transaction([guard(0),guard(0)]);
+  assert.equal(result.state.revision,0);assert.equal(result.inverse.length,0);assert.equal(f.writes.length,0);assert.deepEqual(f.data,{});
+});
+
+test('a failed guard anywhere rejects the whole temporary batch and later valid writes recover',async()=>{
+  const f=fixture();await f.repo.transaction([add('Original')]);const before=structuredClone(f.data);
+  await assert.rejects(f.repo.transaction([add('Temporary'),guard(0),add('Never applied')]),/changed after preview/);
+  assert.deepEqual(f.data,before);assert.equal(f.writes.length,1);
+  const result=await f.repo.transaction([guard(1),add('Reviewed')]);assert.equal(result.state.revision,2);assert.equal(result.inverse.length,1);
+});
+
+test('guard produces no inverse and exact undo preserves later unrelated events',async()=>{
+  const f=fixture();await f.repo.transaction([add('Original')]);
+  const reviewed=await f.repo.transaction([guard(1),add('Chapter 5'),add('Chapter 7')]);
+  assert.equal(reviewed.inverse.length,2);assert(reviewed.inverse.every(action=>action.type==='removeLegacy'));
+  await f.repo.transaction([add('Later unrelated appointment')]);
+  await f.repo.undo(reviewed.inverse);
+  assert.deepEqual(f.data.hq_calendar_events,{'2026-11-30':['Original','Later unrelated appointment']});
+});
+
+test('storage failure leaves the guarded batch unapplied and retryable at the same revision',async()=>{
+  const f=fixture();await f.repo.transaction([add('Original')]);const before=structuredClone(f.data);
+  f.hooks.write=async()=>{throw Error('Quota');};await assert.rejects(f.repo.transaction([guard(1),add('Reviewed')]),/Quota/);assert.deepEqual(f.data,before);
+  f.hooks.write=async()=>{};await f.repo.transaction([guard(1),add('Reviewed')]);assert.equal(f.data.hq_calendar_revision_v1,2);
+});
+
+test('malformed saved maps, rows and revisions fail closed without changing raw data',async()=>{
+  const invalid=[];
+  for(const key of ['hq_calendar_events','hq_calendar_details_v2','hq_calendar_entry_ids_v1'])for(const value of [null,[],false,'broken',new Date('2026-11-30'),new Map(),new Set()])invalid.push({[key]:value});
+  for(const values of ['not an array',null,[null],[12],[''],['x'.repeat(501)]])invalid.push({hq_calendar_events:{'2026-11-30':values}});
+  invalid.push({hq_calendar_events:{'2026-11-31':['Original']}});
+  invalid.push({hq_calendar_entry_ids_v1:{'2026-11-30':null}});
+  invalid.push({hq_calendar_entry_ids_v1:{'2026-11-30':'not an array'}});
+  for(const revision of [null,'0','broken',-1,0.5,NaN,Infinity,Number.MAX_SAFE_INTEGER+1])invalid.push({hq_calendar_revision_v1:revision});
+  for(const saved of invalid){
+    const f=fixture();Object.assign(f.data,structuredClone(saved));const before=structuredClone(f.data);
+    await assert.rejects(f.repo.transaction([guard(0),add('Do not overwrite')]));
+    assert.deepEqual(f.data,before);assert.equal(f.writes.length,0);
+    await assert.rejects(f.repo.transaction([add('Still do not overwrite')]));
+    assert.deepEqual(f.data,before);assert.equal(f.writes.length,0);
+  }
+});
+
+test('valid legacy calendar without identifier rows upgrades without discarding content',async()=>{
+  const f=fixture();f.data.hq_calendar_events={'2026-11-30':['Legacy original']};
+  const before=structuredClone(f.data),read=await f.repo.readState();
+  assert.deepEqual(f.data,before);assert.equal(f.writes.length,0);assert.equal(read.revision,0);assert.equal(read.ids['2026-11-30'].length,1);
+  const result=await f.repo.transaction([guard(0),add('Reviewed')]);
+  assert.deepEqual(f.data.hq_calendar_events,{'2026-11-30':['Legacy original','Reviewed']});
+  assert.equal(f.data.hq_calendar_entry_ids_v1['2026-11-30'].length,2);assert.equal(result.state.revision,1);
+  await f.repo.undo(result.inverse);assert.deepEqual(f.data.hq_calendar_events,{'2026-11-30':['Legacy original']});
+});
+
+test('safe-integer revision exhaustion refuses mutation instead of corrupting the counter',async()=>{
+  const f=fixture();f.data.hq_calendar_revision_v1=Number.MAX_SAFE_INTEGER;const before=structuredClone(f.data);
+  const checked=await f.repo.transaction([guard(Number.MAX_SAFE_INTEGER)]);assert.equal(checked.state.revision,Number.MAX_SAFE_INTEGER);assert.equal(f.writes.length,0);
+  await assert.rejects(f.repo.transaction([guard(Number.MAX_SAFE_INTEGER),add('Not applied')]),/revision limit/);
+  assert.deepEqual(f.data,before);assert.equal(f.writes.length,0);
+});
+
+test('schedule Undo is durable in the same guarded storage commit as its calendar additions',async()=>{
+  const f=fixture();await f.repo.transaction([add('Original')]);const writes=f.writes.length;
+  const result=await f.repo.transaction([guard(1),add('Chapter 5'),add('Chapter 7'),{type:'recordScheduleUndo'}]);
+  assert.equal(f.writes.length,writes+1);
+  const commit=f.writes.at(-1);assert(commit.hq_calendar_events);assert.deepEqual(commit.hq_schedule_plan_undo_v1.inverse,JSON.parse(JSON.stringify(result.inverse)));
+  assert.equal(result.inverse.length,2);assert(result.inverse.every(action=>action.type==='removeLegacy'));assert(Number.isFinite(commit.hq_schedule_plan_undo_v1.createdAt));
+  await f.repo.transaction([add('Later unrelated appointment')]);
+  await f.repo.undo(f.data.hq_schedule_plan_undo_v1.inverse);
+  assert.deepEqual(f.data.hq_calendar_events,{'2026-11-30':['Original','Later unrelated appointment']});
+});
+
+test('schedule Undo quota failure changes neither calendar nor previous Undo and permits safe retry',async()=>{
+  const f=fixture();await f.repo.transaction([add('Original')]);f.data.hq_schedule_plan_undo_v1={inverse:[{type:'sentinel'}],createdAt:1};const before=structuredClone(f.data),writes=f.writes.length;
+  f.hooks.write=async values=>{assert(values.hq_schedule_plan_undo_v1);throw Error('Quota');};
+  await assert.rejects(f.repo.transaction([guard(1),add('Chapter 5'),{type:'recordScheduleUndo'}]),/Quota/);assert.deepEqual(f.data,before);assert.equal(f.writes.length,writes);
+  f.hooks.write=async()=>{};await f.repo.transaction([guard(1),add('Chapter 5'),{type:'recordScheduleUndo'}]);assert.equal(f.data.hq_calendar_revision_v1,2);assert.equal(f.data.hq_schedule_plan_undo_v1.inverse.length,1);
+});
+
+test('schedule Undo marker accepts only guarded add-only batches with no caller-controlled storage fields',async()=>{
+  for(const actions of [
+    [{type:'recordScheduleUndo'}],
+    [add('Chapter'),{type:'recordScheduleUndo'}],
+    [guard(0),{type:'recordScheduleUndo'}],
+    [guard(0),{type:'removeEvent',id:'other'},{type:'recordScheduleUndo'}],
+    [guard(0),add('Chapter'),{type:'recordScheduleUndo',key:'secret'}],
+    [guard(0),{type:'recordScheduleUndo'},add('Chapter')],
+    [guard(0),add('Chapter'),{type:'recordScheduleUndo'},{type:'recordScheduleUndo'}],
+  ]){const f=fixture();await assert.rejects(f.repo.transaction(actions),/guarded schedule-add/);assert.equal(f.writes.length,0);assert.deepEqual(f.data,{});}
+  const f=fixture();await f.repo.transaction([add('Already present')]);const result=await f.repo.transaction([guard(1),add('Already present'),{type:'recordScheduleUndo'}]);assert.equal(result.inverse.length,0);assert.equal(f.data.hq_schedule_plan_undo_v1,null);
+});

@@ -478,9 +478,10 @@ try{
      if(originalViewport)await page.setViewportSize(originalViewport);
    }
  });
- await check('Focused Maths preview preserves exact sessions and shows insufficient capacity without calendar writes',async()=>{
-   const keys=['hq_schedule_plan_draft_v1','hq_schedule_plan_summary_v1'];
+ await check('Focused Maths preview preserves sessions and rejects stale Apply without losing intervening events',async()=>{
+   const keys=['hq_schedule_plan_draft_v1','hq_schedule_plan_summary_v1','hq_schedule_plan_undo_v1','hq_calendar_events','hq_calendar_details_v2','hq_calendar_entry_ids_v1','hq_calendar_revision_v1','hq_schedule_profiles','hq_active_schedule_profile'];
    const saved=await worker.evaluate(keys=>chrome.storage.local.get(keys),keys);
+   await worker.evaluate(()=>chrome.storage.local.set({hq_calendar_events:{},hq_calendar_details_v2:{},hq_calendar_entry_ids_v1:{},hq_calendar_revision_v1:0}));
    const fresh=await context.newPage();
    try{
      await fresh.setViewportSize({width:320,height:960});await fresh.emulateMedia({reducedMotion:'reduce'});
@@ -493,19 +494,36 @@ try{
        const days=Object.fromEntries(['sun','mon','tue','wed','thu','fri','sat'].map(day=>[day,[]]));
        const day=['sun','mon','tue','wed','thu','fri','sat'][tomorrow.getDay()];days[day]=[{s:'16:00',e:'18:00',t:'Flex study'}];
        Schedule.profiles.synthetic_math={name:'Synthetic Maths',days};Schedule.activeId='synthetic_math';
+       await chrome.storage.local.set({hq_schedule_profiles:Schedule.profiles,hq_active_schedule_profile:Schedule.activeId});
        const args={title:'Synthetic Maths',subject:'Maths',chapters:{values:[5,7,8,10]},deadline,minutes:25};
        const full=await Schedule.buildFocusedPlan(args);
        const durations=full.map(item=>Schedule.toMinutes(item.e)-Schedule.toMinutes(item.s));
        const fullMessage=Schedule.focusPlanMessage();
+       const previewCalendarUnchanged=before===JSON.stringify(await chrome.storage.local.get(calKeys));
+       const intervening=await CalendarRepository.addLegacy(deadline,'Synthetic intervening event');
+       let staleError='';try{await HQFocusedPlanning.apply.call(Schedule);}catch(error){staleError=error.message;}
+       const afterStale=await chrome.storage.local.get(calKeys),interveningKept=afterStale.hq_calendar_events[deadline].includes('Synthetic intervening event');
+       await CalendarRepository.undo(intervening.inverse);
+       await Schedule.buildFocusedPlan(args);await Schedule.applyTaskPlan();
+       const applied=await chrome.storage.local.get([...calKeys,'hq_schedule_plan_undo_v1']);
+       const appliedCount=(applied.hq_calendar_events[deadline]||[]).filter(text=>text.startsWith('HQ plan ')).length;
+       const durableUndoCount=applied.hq_schedule_plan_undo_v1?.inverse?.length;
+       const later=await CalendarRepository.addLegacy(deadline,'Synthetic later event');
+       await Schedule.undoTaskPlan();
+       const undone=await chrome.storage.local.get([...calKeys,'hq_schedule_plan_undo_v1']);
+       const exactUndo=JSON.stringify(undone.hq_calendar_events[deadline])===JSON.stringify(['Synthetic later event'])&&!Object.hasOwn(undone,'hq_schedule_plan_undo_v1');
+       await CalendarRepository.undo(later.inverse);
        days[day]=[{s:'16:00',e:'16:10',t:'Flex study'}];await Schedule.buildFocusedPlan({...args,minutes:60});
-       return {chapters:full.map(item=>item.text),durations,fullMessage,remaining:Schedule._planDraftSummary.unscheduled.length,preview:document.getElementById('schedule-smart-plan-preview').textContent,disabled:document.getElementById('schedule-apply-plan-btn').disabled,calendarUnchanged:before===JSON.stringify(await chrome.storage.local.get(calKeys))};
+       return {chapters:full.map(item=>item.text),durations,fullMessage,remaining:Schedule._planDraftSummary.unscheduled.length,preview:document.getElementById('schedule-smart-plan-preview').textContent,disabled:document.getElementById('schedule-apply-plan-btn').disabled,previewCalendarUnchanged,staleError,interveningKept,appliedCount,durableUndoCount,exactUndo};
      });
      assert.deepEqual(evidence.chapters,['Maths · Chapter 5','Maths · Chapter 7','Maths · Chapter 8','Maths · Chapter 10']);assert.deepEqual(evidence.durations,[25,25,25,25]);
-     assert.match(evidence.fullMessage,/4\/4/);assert.equal(evidence.remaining,4);assert.equal(evidence.disabled,true);assert.equal(evidence.calendarUnchanged,true);
-     assert.match(evidence.preview,/240.*minutes/);assert.match(evidence.preview,/calendar conflicts not yet checked/);
+     assert.match(evidence.fullMessage,/4\/4/);assert.equal(evidence.remaining,4);assert.equal(evidence.disabled,true);assert.equal(evidence.previewCalendarUnchanged,true);
+     assert.match(evidence.staleError,/Calendar changed/);assert.equal(evidence.interveningKept,true);
+     assert.equal(evidence.appliedCount,4);assert.equal(evidence.durableUndoCount,4);assert.equal(evidence.exactUndo,true);
+     assert.match(evidence.preview,/240.*minutes/);assert.match(evidence.preview,/Calendar commitments checked/);
      assert.equal(await fresh.locator('#schedule-smart-plan').isVisible(),true);
      await fresh.locator('#schedule-flyout .flyout-close').click();
-     return {...evidence,scope:'Synthetic timetable-only draft; no Apply, no live calendar/provider, not complete rescheduling acceptance.'};
+     return {...evidence,scope:'Disposable synthetic calendar: preview makes no event writes; stale Apply refused; Schedule Apply persists four plan blocks and Undo; Schedule Undo preserves a later unrelated event. No live account/provider or complete rescheduling acceptance.'};
    }finally{
      await fresh.close();await worker.evaluate(async({keys,saved})=>{for(const key of keys)if(Object.hasOwn(saved,key))await chrome.storage.local.set({[key]:saved[key]});else await chrome.storage.local.remove(key);},{keys,saved});await page.bringToFront();
    }

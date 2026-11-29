@@ -349,10 +349,8 @@ const Schedule = {
     document.getElementById("schedule-add-block-btn").onclick = () => this.startAddBlock();
     document.getElementById("schedule-start-blank-btn").onclick = () => this.createFirstProfile(false);
     document.getElementById("schedule-use-hq-template-btn").onclick = () => this.createFirstProfile(true);
-    document.getElementById("schedule-plan-tasks-btn").onclick = () => this.buildTaskPlan();
-    document.getElementById("schedule-apply-plan-btn").onclick = () => this.applyTaskPlan();
-    document.getElementById("schedule-dismiss-plan-btn").onclick = () => this.dismissTaskPlan();
-    document.getElementById("schedule-undo-plan-btn").onclick = () => this.undoTaskPlan();
+    document.getElementById("schedule-plan-tasks-btn").onclick = () => {void this.buildTaskPlan().catch(error=>Wallpaper?.toast?.(error.message||'Plan generation failed. Retry.'));};
+    for(const [action,method]of [['apply','applyTaskPlan'],['dismiss','dismissTaskPlan'],['undo','undoTaskPlan']])document.getElementById(`schedule-${action}-plan-btn`).onclick=()=>{void this[method]().catch(error=>Wallpaper?.toast?.(error.message||'Schedule action failed. Review and retry.'));};
     document.getElementById("schedule-undo-plan-btn").disabled = !s.hq_schedule_plan_undo_v1;
     document.getElementById("schedule-day-tabs").addEventListener("click", (e) => {
       const btn = e.target.closest(".schedule-day-tab");
@@ -361,7 +359,7 @@ const Schedule = {
 
     this.renderProfileSelect();
     this.render();
-    this.restorePlanDraft(s);
+    if(s.hq_schedule_plan_summary_v1?.kind==='focused'&&Array.isArray(s.hq_schedule_plan_draft_v1))await this.restorePlanDraft(s);
     if(this._planDraft.length || this._planDraftSummary)this.renderTaskPlan();
 
     // The "current block" highlight in Today view depends on the clock,
@@ -584,64 +582,21 @@ const Schedule = {
   },
 
   async buildTaskPlan() {
-    if (!this.active) return;
-    const date = this.planningDate();
-    const dayKey = SCHEDULE_DAY_KEYS[date.getDay()];
-    const today = hqLocalDateKey(date) === hqLocalDateKey();
-    const nowMinutes = new Date().getHours() * 60 + new Date().getMinutes();
-    const phase = this.activePhase(this.active, date);
-    const slots = this.blocksFor(this.active, dayKey, date)
-      .filter(block => this.isFlexibleBlock(block) && (!today || this.toMinutes(block.e) > nowMinutes + 10))
-      .map(block => ({ ...block, availableStart: today ? Math.max(this.toMinutes(block.s), nowMinutes + 5) : this.toMinutes(block.s), end: this.toMinutes(block.e) }))
-      .filter(block => block.end - block.availableStart >= 10);
-    const tasks = Tasks.data.filter(task => !task.done).sort((a, b) => this.priorityScore(b, phase) - this.priorityScore(a, phase));
-    const draft = [];
-    for (const slot of slots) {
-      const task = tasks.find(candidate => !draft.some(entry => entry.taskId === candidate.id));
-      if (!task) break;
-      const duration = Math.min(Math.max(10, Number(task.estMinutes) || 25), slot.end - slot.availableStart);
-      draft.push({
-        id: crypto.randomUUID(), taskId: task.id, text: task.text,
-        venture: task.venture || "Task", priority: task.priority || "normal",
-        dateKey: hqLocalDateKey(date), s: this.fromMinutes(slot.availableStart), e: this.fromMinutes(slot.availableStart + duration),
-        slot: slot.t, reason: `${task.priority ? `${task.priority} priority · ` : ""}${phase ? phase.label : "active timetable"}`,
-      });
-      if (draft.length >= 5) break;
-    }
-    this._planDraft = draft;
-    this._planDraftSummary = null;
-    await chrome.storage.local.set({ hq_schedule_plan_draft_v1: draft, hq_schedule_plan_summary_v1:null });
-    this.renderTaskPlan(date);
+    await ScriptLoader.load("js/focused-planning.js");
+    return HQFocusedPlanning.buildLegacy.call(this);
   },
 
   chapterValues(chapters) {
-    if(chapters==null)return [];
-    if (Array.isArray(chapters.values)) {
-      const values=[...new Set(chapters.values.map(Number))];
-      if(!values.length||values.length>31 || values.some(value=>!Number.isInteger(value)||value<1))throw new Error("Choose up to 31 positive whole chapter numbers.");
-      return values;
-    }
-    if (!Number.isFinite(Number(chapters.start)) || !Number.isFinite(Number(chapters.end)))throw new Error("Choose up to 31 positive whole chapter numbers.");
-    const start = Number(chapters.start);
-    const end = Number(chapters.end);
-    if (!Number.isInteger(start)||!Number.isInteger(end)||start<1||end<start||end-start+1>31)throw new Error("Choose up to 31 positive whole chapter numbers.");
-    return Array.from({ length:end-start+1 }, (_, index) => start + index);
+    return HQFocusedPlanning.chapters(chapters);
   },
 
-  restorePlanDraft(saved) {
-    const draft=saved.hq_schedule_plan_draft_v1,summary=saved.hq_schedule_plan_summary_v1;
-    const dateValid=value=>typeof value==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(value)&&Number.isFinite(new Date(`${value}T12:00:00`).getTime())&&hqLocalDateKey(new Date(`${value}T12:00:00`))===value;
-    const timeValid=value=>typeof value==='string'&&/^([01]\d|2[0-3]):[0-5]\d$/.test(value);
-    const valid=Array.isArray(draft)&&draft.length<=10&&draft.every(item=>item&&typeof item.text==='string'&&item.text.length<=500&&dateValid(item.dateKey)&&timeValid(item.s)&&timeValid(item.e)&&this.toMinutes(item.s)<this.toMinutes(item.e));
-    const matching=valid&&summary?.version===1&&summary.kind==='focused'&&summary.profileId===this.activeId&&dateValid(summary.deadline)&&dateValid(summary.through)&&Number.isInteger(summary.sessionMinutes)&&summary.sessionMinutes>=10&&summary.sessionMinutes<=180&&Number.isInteger(summary.requested)&&summary.requested>=0&&summary.requested<=31&&summary.scheduled===draft.length&&draft.every(item=>this.toMinutes(item.e)-this.toMinutes(item.s)===summary.sessionMinutes)&&Array.isArray(summary.unscheduled)&&summary.unscheduled.length===summary.requested-summary.scheduled&&summary.unscheduled.every(item=>item&&typeof item.label==='string'&&item.label.length<=500&&item.minutes===summary.sessionMinutes);
-    this._planDraft=matching?draft:[];
-    this._planDraftSummary=matching?summary:null;
+  async restorePlanDraft(saved) {
+    await ScriptLoader.load("js/focused-planning.js");
+    HQFocusedPlanning.restore.call(this,saved);
   },
 
   focusedPlanSummaryText() {
-    const summary=this._planDraftSummary;
-    if(!summary)return '';
-    return `${summary.scheduled}/${summary.requested} requested sessions drafted at ${summary.sessionMinutes} minutes each; ${summary.unscheduled.length} unscheduled (${summary.unscheduled.reduce((sum,item)=>sum+item.minutes,0)} minutes). Timetable capacity only; calendar conflicts not yet checked. ${summary.horizonLimited?'Preview limited to 21 days ahead. ':''}At most 10 blocks per preview.`;
+    return typeof HQFocusedPlanning==='undefined'?'':HQFocusedPlanning.summary.call(this);
   },
 
   focusPlanMessage() { return this.focusedPlanSummaryText(); },
@@ -689,16 +644,24 @@ const Schedule = {
 
   async applyTaskPlan() {
     if (!this._planDraft.length) return;
+    const reviewedDraft=this._planDraft,reviewedSummary=this._planDraftSummary;
     const entries = this._planDraft.map(item => ({ dateKey: item.dateKey, text: `HQ plan ${item.s}–${item.e}: ${item.text}` }));
-    const result = await CalendarRepository.addLegacyMany(entries);
+    let result;
+    if(reviewedSummary?.kind==='focused'){
+      await ScriptLoader.load("js/focused-planning.js");
+      if(this._planDraft!==reviewedDraft||this._planDraftSummary!==reviewedSummary)throw new Error('Preview changed. Review it again before applying.');
+      result=await HQFocusedPlanning.apply.call(this);
+    }else result=await CalendarRepository.addLegacyMany(entries);
     CalendarRepository.syncCalendar(result);
-    if (result.inverse.length) await chrome.storage.local.set({ hq_schedule_plan_undo_v1: { inverse: result.inverse, createdAt: Date.now() } });
-    else await chrome.storage.local.remove("hq_schedule_plan_undo_v1");
+    if(reviewedSummary?.kind!=='focused'){
+      if (result.inverse.length) await chrome.storage.local.set({ hq_schedule_plan_undo_v1: { inverse: result.inverse, createdAt: Date.now() } });
+      else await chrome.storage.local.remove("hq_schedule_plan_undo_v1");
+    }
     document.getElementById("schedule-undo-plan-btn").disabled = !result.inverse.length;
     await Calendar.render();
     await Today?.render?.();
     Wallpaper?.toast?.(result.inverse.length ? `${result.inverse.length} reviewed task block${result.inverse.length === 1 ? "" : "s"} added to your calendar.` : "Those task blocks were already on the calendar; nothing was duplicated.");
-    await this.dismissTaskPlan();
+    if(this._planDraft===reviewedDraft&&this._planDraftSummary===reviewedSummary)await this.dismissTaskPlan();
   },
 
   async undoTaskPlan() {
