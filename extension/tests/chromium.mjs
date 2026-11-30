@@ -495,6 +495,8 @@ try{
        const day=['sun','mon','tue','wed','thu','fri','sat'][tomorrow.getDay()];days[day]=[{s:'16:00',e:'18:00',t:'Flex study'}];
        Schedule.profiles.synthetic_math={name:'Synthetic Maths',days};Schedule.activeId='synthetic_math';
        await chrome.storage.local.set({hq_schedule_profiles:Schedule.profiles,hq_active_schedule_profile:Schedule.activeId});
+       const storedProfile=(await chrome.storage.local.get('hq_schedule_profiles')).hq_schedule_profiles.synthetic_math;
+       const storageChangedPropertyOrder=JSON.stringify(storedProfile)!==JSON.stringify(Schedule.profiles.synthetic_math);
        const args={title:'Synthetic Maths',subject:'Maths',chapters:{values:[5,7,8,10]},deadline,minutes:25};
        const full=await Schedule.buildFocusedPlan(args);
        const durations=full.map(item=>Schedule.toMinutes(item.e)-Schedule.toMinutes(item.s));
@@ -514,7 +516,7 @@ try{
        const exactUndo=JSON.stringify(undone.hq_calendar_events[deadline])===JSON.stringify(['Synthetic later event'])&&!Object.hasOwn(undone,'hq_schedule_plan_undo_v1');
        await CalendarRepository.undo(later.inverse);
        days[day]=[{s:'16:00',e:'16:10',t:'Flex study'}];await Schedule.buildFocusedPlan({...args,minutes:60});
-       return {chapters:full.map(item=>item.text),durations,fullMessage,remaining:Schedule._planDraftSummary.unscheduled.length,preview:document.getElementById('schedule-smart-plan-preview').textContent,disabled:document.getElementById('schedule-apply-plan-btn').disabled,previewCalendarUnchanged,staleError,interveningKept,appliedCount,durableUndoCount,exactUndo};
+       return {chapters:full.map(item=>item.text),durations,fullMessage,remaining:Schedule._planDraftSummary.unscheduled.length,preview:document.getElementById('schedule-smart-plan-preview').textContent,disabled:document.getElementById('schedule-apply-plan-btn').disabled,previewCalendarUnchanged,staleError,interveningKept,appliedCount,durableUndoCount,exactUndo,storageChangedPropertyOrder};
      });
      assert.deepEqual(evidence.chapters,['Maths · Chapter 5','Maths · Chapter 7','Maths · Chapter 8','Maths · Chapter 10']);assert.deepEqual(evidence.durations,[25,25,25,25]);
      assert.match(evidence.fullMessage,/4\/4/);assert.equal(evidence.remaining,4);assert.equal(evidence.disabled,true);assert.equal(evidence.previewCalendarUnchanged,true);

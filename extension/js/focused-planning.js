@@ -50,10 +50,37 @@ const HQFocusedPlanning = {
   },
   dateValid(value) { return typeof value==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(value)&&Number.isFinite(new Date(`${value}T12:00:00`).getTime())&&hqLocalDateKey(new Date(`${value}T12:00:00`))===value; },
   timeValid(value) { return typeof value==='string'&&/^([01]\d|2[0-3]):[0-5]\d$/.test(value); },
+  profileBasis(profile) {
+    const seen=new Set(),invalid=()=>{throw new Error('Timetable profile changed or contains unsupported data. Generate another preview.');};
+    const canonical=value=>{
+      if(value===null||typeof value==='string'||typeof value==='boolean')return value;
+      if(typeof value==='number'&&Number.isFinite(value))return value;
+      if(typeof value!=='object'||seen.has(value))return invalid();
+      seen.add(value);
+      const descriptors=Object.getOwnPropertyDescriptors(value),keys=Reflect.ownKeys(descriptors);
+      const data=key=>{const descriptor=descriptors[key];if(!descriptor||!descriptor.enumerable||!Object.hasOwn(descriptor,'value'))return invalid();return canonical(descriptor.value);};
+      let result;
+      if(Array.isArray(value)){
+        if(keys.length!==value.length+1||keys.some(key=>typeof key!=='string'))return invalid();
+        result=Array.from({length:value.length},(_,index)=>data(String(index)));
+      }
+      else{
+        const prototype=Object.getPrototypeOf(value),constructor=prototype&&Object.getOwnPropertyDescriptor(prototype,'constructor')?.value;
+        if(prototype!==null&&(Object.getPrototypeOf(prototype)!==null||typeof constructor!=='function'||constructor.prototype!==prototype||Function.prototype.toString.call(constructor)!==Function.prototype.toString.call(Object)))return invalid();
+        if(keys.some(key=>typeof key!=='string'))return invalid();
+        result=Object.create(null);
+        for(const key of keys.sort())result[key]=data(key);
+      }
+      seen.delete(value);return result;
+    };
+    if(!profile||Array.isArray(profile)||typeof profile!=='object')return invalid();
+    return JSON.stringify(canonical(profile));
+  },
   restore(saved) {
     const draft=saved.hq_schedule_plan_draft_v1,summary=saved.hq_schedule_plan_summary_v1;
+    let profileBasis;try{profileBasis=HQFocusedPlanning.profileBasis(this.active);}catch{this._planDraft=[];this._planDraftSummary=null;return;}
     const valid=Array.isArray(draft)&&draft.length<=10&&draft.every(item=>item&&typeof item.text==='string'&&item.text.length<=450&&HQFocusedPlanning.dateValid(item.dateKey)&&HQFocusedPlanning.timeValid(item.s)&&HQFocusedPlanning.timeValid(item.e)&&this.toMinutes(item.s)<this.toMinutes(item.e));
-    const matching=valid&&summary?.version===2&&summary.kind==='focused'&&summary.profileId===this.activeId&&summary.profileBasis===JSON.stringify(this.active)&&Number.isInteger(summary.calendarRevision)&&summary.calendarRevision>=0&&HQFocusedPlanning.dateValid(summary.deadline)&&HQFocusedPlanning.dateValid(summary.through)&&Number.isInteger(summary.sessionMinutes)&&summary.sessionMinutes>=10&&summary.sessionMinutes<=180&&Number.isInteger(summary.requested)&&summary.requested>=0&&summary.requested<=31&&summary.scheduled===draft.length&&draft.every(item=>item.dateKey<=summary.deadline&&this.toMinutes(item.e)-this.toMinutes(item.s)===summary.sessionMinutes)&&Array.isArray(summary.unscheduled)&&summary.unscheduled.length===summary.requested-summary.scheduled&&summary.unscheduled.every(item=>item&&typeof item.label==='string'&&item.label.length<=450&&item.minutes===summary.sessionMinutes);
+    const matching=valid&&summary?.version===2&&summary.kind==='focused'&&summary.profileId===this.activeId&&summary.profileBasis===profileBasis&&Number.isInteger(summary.calendarRevision)&&summary.calendarRevision>=0&&HQFocusedPlanning.dateValid(summary.deadline)&&HQFocusedPlanning.dateValid(summary.through)&&Number.isInteger(summary.sessionMinutes)&&summary.sessionMinutes>=10&&summary.sessionMinutes<=180&&Number.isInteger(summary.requested)&&summary.requested>=0&&summary.requested<=31&&summary.scheduled===draft.length&&draft.every(item=>item.dateKey<=summary.deadline&&this.toMinutes(item.e)-this.toMinutes(item.s)===summary.sessionMinutes)&&Array.isArray(summary.unscheduled)&&summary.unscheduled.length===summary.requested-summary.scheduled&&summary.unscheduled.every(item=>item&&typeof item.label==='string'&&item.label.length<=450&&item.minutes===summary.sessionMinutes);
     this._planDraft=matching?draft:[];this._planDraftSummary=matching?summary:null;
   },
   calendarBusy(state) {
@@ -113,9 +140,9 @@ const HQFocusedPlanning = {
     const horizon=new Date(start.getFullYear(),start.getMonth(),start.getDate()+21,12);
     const last = new Date(Math.min(finalDate.getTime(), horizon.getTime()));
     const chapterValues = this.chapterValues(chapters);
-    const profileId=this.activeId,profileBasis=JSON.stringify(this.active);
+    const profileId=this.activeId,profileBasis=HQFocusedPlanning.profileBasis(this.active);
     const calendar=await CalendarRepository.readState(),busy=HQFocusedPlanning.calendarBusy(calendar);
-    if(this.activeId!==profileId||JSON.stringify(this.active)!==profileBasis)throw new Error('Timetable changed. Generate another preview.');
+    if(this.activeId!==profileId||HQFocusedPlanning.profileBasis(this.active)!==profileBasis)throw new Error('Timetable changed. Generate another preview.');
     const chapterUnits = chapterValues.map(chapter => `${subject || "Study"} · Chapter ${chapter}`);
     const matchingTasks = (typeof Tasks !== "undefined" ? Tasks.data : [])
       .filter(task => !task.done && new RegExp(String(subject || "study").replace(/[^a-z0-9]+/gi, "|"), "i").test(`${task.text || ""} ${task.venture || ""}`))
@@ -150,7 +177,7 @@ const HQFocusedPlanning = {
       }
     }
     const summary={version:2,kind:'focused',profileId,profileBasis,calendarRevision:calendar.revision,requested:units.length,scheduled:draft.length,sessionMinutes:safeMinutes,deadline,through:hqLocalDateKey(last),horizonLimited:finalDate>horizon,unscheduled:units.slice(unitIndex).map(unit=>({label:unit.label,minutes:safeMinutes}))};
-    if(this.activeId!==profileId||JSON.stringify(this.active)!==profileBasis)throw new Error('Timetable changed. Generate another preview.');
+    if(this.activeId!==profileId||HQFocusedPlanning.profileBasis(this.active)!==profileBasis)throw new Error('Timetable changed. Generate another preview.');
     await chrome.storage.local.set({ hq_schedule_plan_draft_v1:draft, hq_schedule_plan_summary_v1:summary });
     this._planDraft = draft;
     this._planDraftSummary=summary;
@@ -162,14 +189,14 @@ const HQFocusedPlanning = {
   async apply() {
     const summary=this._planDraftSummary,draft=this._planDraft;
     if(summary?.version!==2||!Number.isInteger(summary.calendarRevision)||summary.calendarRevision<0)throw new Error('Rebuild this older preview before applying.');
-    if(summary.profileId!==this.activeId||summary.profileBasis!==JSON.stringify(this.active))throw new Error('Timetable changed. Generate another preview.');
+    if(summary.profileId!==this.activeId||summary.profileBasis!==HQFocusedPlanning.profileBasis(this.active))throw new Error('Timetable changed. Generate another preview.');
     const stored=await chrome.storage.local.get(['hq_schedule_profiles','hq_active_schedule_profile']);
-    if(stored.hq_active_schedule_profile!==summary.profileId||JSON.stringify(stored.hq_schedule_profiles?.[summary.profileId])!==summary.profileBasis)throw new Error('Saved timetable changed. Generate another preview.');
+    if(stored.hq_active_schedule_profile!==summary.profileId||HQFocusedPlanning.profileBasis(stored.hq_schedule_profiles?.[summary.profileId])!==summary.profileBasis)throw new Error('Saved timetable changed. Generate another preview.');
     const now=new Date(),today=hqLocalDateKey(now),minute=now.getHours()*60+now.getMinutes();
     if(draft.some(item=>!HQFocusedPlanning.dateValid(item.dateKey)||item.dateKey<today||(item.dateKey===today&&this.toMinutes(item.s)<=minute)))throw new Error('A proposed session has already started. Generate another preview.');
     const calendar=await CalendarRepository.readState();
     if(calendar.revision!==summary.calendarRevision)throw new Error('Calendar changed. Generate another preview.');
-    if(summary.profileId!==this.activeId||summary.profileBasis!==JSON.stringify(this.active))throw new Error('Timetable changed. Generate another preview.');
+    if(summary.profileId!==this.activeId||summary.profileBasis!==HQFocusedPlanning.profileBasis(this.active))throw new Error('Timetable changed. Generate another preview.');
     if(this._planDraft!==draft||this._planDraftSummary!==summary)throw new Error('Preview changed. Review it again before applying.');
     const entries=draft.map(item=>({type:'addLegacy',dateKey:item.dateKey,text:`HQ plan ${item.s}–${item.e}: ${item.text}`,dedupe:true}));
     return CalendarRepository.transaction([{type:'assertRevision',revision:summary.calendarRevision},...entries,{type:'recordScheduleUndo'}]);

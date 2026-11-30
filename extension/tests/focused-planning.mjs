@@ -111,3 +111,52 @@ test('applying an earlier preview never dismisses a newer preview prepared durin
 test('a newer preview during helper loading or snapshot read aborts Apply before any commit',async()=>{
   for(const phase of ['load','read']){const f=fixture();await f.build();f.seedProfile();f.hooks[phase]=async()=>{f.hooks[phase]=()=>{};await f.build({chapters:{values:[11]}});};await assert.rejects(f.schedule.applyTaskPlan(),/Preview changed/);assert.equal(f.commits.length,0);assert.match(f.schedule._planDraft[0].text,/Chapter 11/);assert.match(f.data.hq_schedule_plan_draft_v1[0].text,/Chapter 11/);}
 });
+
+test('nested storage property reordering permits focused Apply and matching-profile restore',async()=>{
+  const original={name:'Synthetic Maths',days:{mon:[{s:'16:00',e:'18:00',t:'Flex study',meta:{colour:'blue',enabled:true}}]},settings:{rotation:2,alternate:false}};
+  const reordered={settings:{alternate:false,rotation:2},days:{mon:[{meta:{enabled:true,colour:'blue'},t:'Flex study',e:'18:00',s:'16:00'}]},name:'Synthetic Maths'};
+  assert.notEqual(JSON.stringify(original),JSON.stringify(reordered));
+  const f=fixture();f.schedule.profiles.test=original;await f.build();f.seedProfile();f.data.hq_schedule_profiles.test=reordered;
+  const saved=structuredClone(f.data),expected=structuredClone(f.schedule._planDraft);
+  await f.schedule.applyTaskPlan();assert.equal(f.commits.length,1);assert.equal(f.schedule._planDraft.length,0);
+  const reload=fixture();reload.schedule.profiles.test=structuredClone(reordered);await reload.schedule.restorePlanDraft(saved);
+  assert.deepEqual(JSON.parse(JSON.stringify(reload.schedule._planDraft)),JSON.parse(JSON.stringify(expected)));assert.equal(reload.writes.length,0);
+});
+
+test('canonical profile identity retains array order, changed times and extra fields as meaningful changes',async()=>{
+  const original={name:'Synthetic Maths',days:{mon:[{s:'16:00',e:'17:00',t:'Flex study'},{s:'17:00',e:'18:00',t:'Flex study'}]}};
+  for(const mutate of [profile=>profile.days.mon.reverse(),profile=>profile.days.mon[0].e='16:45',profile=>profile.extra='changed']){
+    const f=fixture();f.schedule.profiles.test=structuredClone(original);await f.build();f.seedProfile();const saved=structuredClone(f.data),preview=f.schedule._planDraft;mutate(f.data.hq_schedule_profiles.test);
+    await assert.rejects(f.schedule.applyTaskPlan(),/Saved timetable changed/);assert.equal(f.commits.length,0);assert.equal(f.schedule._planDraft,preview);assert.equal(f.writes.length,1);
+    const reload=fixture();reload.schedule.profiles.test=structuredClone(f.data.hq_schedule_profiles.test);await reload.schedule.restorePlanDraft(saved);assert.equal(reload.schedule._planDraft.length,0);assert.equal(reload.writes.length,0);
+  }
+});
+
+test('non-JSON and cyclic timetable profile values reject before any preview write',async()=>{
+  const values=[undefined,Infinity,NaN,()=>{},Symbol('invalid'),new Date('2026-11-30'),new Map(),new Set()];
+  const cycle={};cycle.self=cycle;values.push(cycle);
+  const symbolKeyed={};symbolKeyed[Symbol('hidden')]=true;values.push(symbolKeyed);
+  for(const value of values){const f=fixture();f.schedule.profiles.test={name:'Invalid profile',value};await assert.rejects(f.build(),/unsupported data/);assert.equal(f.writes.length,0);assert.equal(f.commits.length,0);assert.equal(f.schedule._planDraft.length,0);}
+});
+
+test('unsupported profile object and array shapes reject without evaluating accessors',async()=>{
+  let getterCalls=0;
+  class ProfileClass{constructor(){this.name='Class profile';}}
+  const inherited=Object.create({days:{mon:[{s:'16:00',e:'18:00',t:'Flex study'}]}});inherited.name='Inherited profile';
+  const accessor={};Object.defineProperty(accessor,'days',{enumerable:true,get(){getterCalls++;return {};}});
+  const nonenumerable={};Object.defineProperty(nonenumerable,'hidden',{value:'unrepresented',enumerable:false});
+  const extraArray=[];extraArray.extra='unrepresented';
+  const symbolArray=[];symbolArray[Symbol('hidden')]=true;
+  const accessorArray=[];Object.defineProperty(accessorArray,'0',{enumerable:true,get(){getterCalls++;return 'hidden';}});
+  const sparseArray=Array(1);
+  for(const value of [new ProfileClass(),inherited,accessor,nonenumerable,extraArray,symbolArray,accessorArray,sparseArray]){
+    const f=fixture();f.schedule.profiles.test={name:'Invalid nested shape',value};await assert.rejects(f.build(),/unsupported data/);assert.equal(f.writes.length,0);assert.equal(f.commits.length,0);
+  }
+  const f=fixture();f.schedule.profiles.test=inherited;await assert.rejects(f.build(),/unsupported data/);assert.equal(f.writes.length,0);assert.equal(getterCalls,0);
+});
+
+test('ordinary cross-realm and null-prototype plain profile objects remain supported',async()=>{
+  const crossRealm=vm.runInNewContext("({name:'Cross realm',days:{mon:[{s:'16:00',e:'18:00',t:'Flex study'}]}})");
+  const nullPrototype=Object.assign(Object.create(null),{name:'Null prototype',days:Object.assign(Object.create(null),{mon:[{s:'16:00',e:'18:00',t:'Flex study'}]})});
+  for(const profile of [crossRealm,nullPrototype]){const f=fixture();f.schedule.profiles.test=profile;assert.equal((await f.build()).length,4);assert.equal(f.writes.length,1);}
+});
