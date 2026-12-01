@@ -11,6 +11,46 @@ function fixture(){
  vm.runInContext(source.slice(source.indexOf('async function moveSelf('),source.indexOf('// Queue creation events'))+';this.move=moveSelf',ctx);
  return {node,classified,data,writes,moves,ctx,hook(fn){hook=fn;},move:()=>ctx.move('a','to',classified)};
 }
+function automaticFixture(){
+ const f=fixture(),alarms=new Map();let now=1000;
+ Object.assign(f.ctx,{getBarId:async()=>'from',scanLegitFolders:async()=>[],getOrCreateFolderPath:async()=>'to',clearBookmarkDecision:async()=>{},markBookmarkDecision:async()=>assert.fail('Strong classification should move'),Classifier:{shouldNeverSort:()=>false,classify:()=>({path:['School & Academics','Mathematics'],confidence:'high'}),normalizePath:path=>path}});
+ vm.runInContext(source.slice(source.indexOf('async function sortAutomaticBookmark('),source.indexOf('const BookmarkAutomation='))+'\nthis.sort=sortAutomaticBookmark;',f.ctx);
+ vm.runInContext(fs.readFileSync(new URL('../js/bookmark-automation.js',import.meta.url),'utf8')+'\nthis.Queue=BookmarkAutoQueue;',f.ctx);
+ const options={storage:f.ctx.chrome.storage.local,locks:navigator.locks,alarms:{async create(name,value){alarms.set(name,value);},async clear(name){alarms.delete(name);}},sort:entry=>f.ctx.sort(entry),now:()=>now};
+ return {...f,alarms,queue:new f.ctx.Queue(options),restart:()=>new f.ctx.Queue(options),advance:milliseconds=>{now+=milliseconds;}};
+}
+test('temporary native bookmark read failure retains actual automatic work across restart and succeeds on retry',async()=>{
+ const f=automaticFixture(),get=f.ctx.chrome.bookmarks.get;let unavailable=true,reads=0;
+ f.ctx.chrome.bookmarks.get=async(...args)=>{reads++;if(unavailable)throw Error('Temporary Chrome API access failure');return get(...args);};
+ await f.queue.enqueue('a',f.classified);
+ assert.equal(f.data[f.queue.key].length,1);assert.equal(f.data[f.queue.key][0].attempts,1);assert.match(f.data[f.queue.statusKey].lastError,/access failure/);assert.equal(f.data[f.queue.statusKey].lastOutcome,undefined);assert.equal(f.moves.length,0);assert(f.alarms.has(f.queue.alarm));
+ await f.restart().wake();assert.equal(reads,1,'Restart must respect durable retry time');assert.equal(f.data[f.queue.key].length,1);
+ unavailable=false;f.advance(60001);await f.restart().wake();assert.equal(f.moves.length,1);assert.equal(f.data[f.queue.key].length,0);assert.equal(f.data[f.queue.statusKey].lastOutcome.outcome,'sorted');assert.equal(f.data.hq_bookmark_undo_v2.length,1);assert(!f.alarms.has(f.queue.alarm));
+});
+test('ancestor read failures cannot acknowledge an existing bookmark as outside sort scope',async()=>{
+ for(const missing of [false,true]){
+  const f=automaticFixture(),get=f.ctx.chrome.bookmarks.get;f.node.parentId='child';f.classified.parentId='child';
+  f.ctx.chrome.bookmarks.get=async id=>{if(id==='child'){if(missing)return [];throw Error('Ancestor access unavailable');}return get(id);};
+  await f.queue.enqueue('a',f.classified);
+  assert.equal(f.data[f.queue.key].length,1);assert.equal(f.data[f.queue.key][0].attempts,1);assert.match(f.data[f.queue.statusKey].lastError,/Ancestor access unavailable|ancestor could not be verified/);assert.equal(f.data[f.queue.statusKey].lastOutcome,undefined);assert.equal(f.moves.length,0);assert(f.alarms.has(f.queue.alarm));
+ }
+});
+test('deep or cyclic ancestry stays queued rather than being falsely acknowledged outside scope',async()=>{
+ for(const cycle of [false,true]){
+  const f=automaticFixture(),get=f.ctx.chrome.bookmarks.get;f.node.parentId='deep-0';f.classified.parentId='deep-0';
+  f.ctx.chrome.bookmarks.get=async id=>id==='a'?get(id):[{id,parentId:cycle?'deep-0':Number(id.slice(5))>=33?'from':`deep-${Number(id.slice(5))+1}`}];
+  await f.queue.enqueue('a',f.classified);assert.equal(f.data[f.queue.key].length,1);assert.equal(f.data[f.queue.statusKey].lastOutcome,undefined);assert.match(f.data[f.queue.statusKey].lastError,/verification limit/);assert.equal(f.moves.length,0);
+ }
+ const outside=automaticFixture(),get=outside.ctx.chrome.bookmarks.get;outside.node.parentId='other-root';outside.classified.parentId='other-root';outside.ctx.chrome.bookmarks.get=async id=>id==='a'?get(id):[{id}];
+ await outside.queue.enqueue('a',outside.classified);assert.equal(outside.data[outside.queue.key].length,0);assert.equal(outside.data[outside.queue.statusKey].lastOutcome.outcome,'outside-sort-scope');assert.equal(outside.moves.length,0);
+});
+test('explicit deletion cancellation clears failed work and restart does not resurrect it',async()=>{
+ const f=automaticFixture();f.ctx.chrome.bookmarks.get=async()=>{throw Error('Read failed before deletion event');};
+ await f.queue.enqueue('a',f.classified);assert.equal(f.data[f.queue.key].length,1);
+ await f.queue.cancel('a');assert.equal(f.data[f.queue.key].length,0);assert(!f.alarms.has(f.queue.alarm));
+ f.advance(60001);await f.restart().wake();assert.equal(f.data[f.queue.key].length,0);assert.equal(f.moves.length,0);
+ const confirmed=automaticFixture();confirmed.ctx.chrome.bookmarks.get=async()=>[];await confirmed.queue.enqueue('a',confirmed.classified);assert.equal(confirmed.data[confirmed.queue.key].length,0);assert.equal(confirmed.data[confirmed.queue.statusKey].lastOutcome.outcome,'deleted');
+});
 test('worker persists prepared intent then applied acknowledgement before committing Undo',async()=>{const f=fixture();await f.move();assert.equal(f.writes[0].hq_bookmark_pending_v1.moves[0].phase,'prepared');assert.equal(f.writes[1].hq_bookmark_pending_v1.moves[0].phase,'applied');assert.equal(f.data.hq_bookmark_undo_v2[0].moves[0].phase,'applied');assert.equal(f.data.hq_bookmark_pending_v1,null);});
 test('worker ack failure retains uncertain prepared intent after actual native move',async()=>{const f=fixture();f.hook(async(_v,count)=>{if(count===1)throw Error('ack quota');});await assert.rejects(f.move(),/ack quota/);assert.equal(f.node.parentId,'to');assert.equal(f.data.hq_bookmark_pending_v1.moves[0].phase,'prepared');assert.equal(f.data.hq_bookmark_undo_v2,undefined);});
 test('worker final commit failure retains applied recovery instead of dropping it',async()=>{const f=fixture();f.hook(async(_v,count)=>{if(count===2)throw Error('commit quota');});await assert.rejects(f.move(),/commit quota/);assert.equal(f.data.hq_bookmark_pending_v1.moves[0].phase,'applied');});

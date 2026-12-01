@@ -479,7 +479,7 @@ try{
    }
  });
  await check('Focused Maths preview preserves sessions and rejects stale Apply without losing intervening events',async()=>{
-   const keys=['hq_schedule_plan_draft_v1','hq_schedule_plan_summary_v1','hq_schedule_plan_undo_v1','hq_calendar_events','hq_calendar_details_v2','hq_calendar_entry_ids_v1','hq_calendar_revision_v1','hq_schedule_profiles','hq_active_schedule_profile'];
+   const keys=['hq_schedule_plan_draft_v1','hq_schedule_plan_summary_v1','hq_schedule_plan_undo_v1','hq_calendar_events','hq_calendar_details_v2','hq_calendar_entry_ids_v1','hq_calendar_revision_v1','hq_schedule_profiles','hq_active_schedule_profile','hq_tasks'];
    const saved=await worker.evaluate(keys=>chrome.storage.local.get(keys),keys);
    await worker.evaluate(()=>chrome.storage.local.set({hq_calendar_events:{},hq_calendar_details_v2:{},hq_calendar_entry_ids_v1:{},hq_calendar_revision_v1:0}));
    const fresh=await context.newPage();
@@ -524,8 +524,30 @@ try{
      assert.equal(evidence.appliedCount,4);assert.equal(evidence.durableUndoCount,4);assert.equal(evidence.exactUndo,true);
      assert.match(evidence.preview,/240.*minutes/);assert.match(evidence.preview,/Calendar commitments checked/);
      assert.equal(await fresh.locator('#schedule-smart-plan').isVisible(),true);
+     const ordinary=await fresh.evaluate(async()=>{
+       const tomorrow=new Date();tomorrow.setDate(tomorrow.getDate()+1);const dateKey=hqLocalDateKey(tomorrow),day=['sun','mon','tue','wed','thu','fri','sat'][tomorrow.getDay()];
+       Schedule.planningDate=()=>tomorrow;
+       Schedule.profiles.synthetic_math.days[day]=[{s:'16:00',e:'18:00',t:'Flex study'},{s:'16:15',e:'17:00',t:'Fixed lesson'}];
+       await Schedule.saveProfiles();
+       Tasks.data=[{id:'ordinary-high',text:'Synthetic high task',priority:'high',estMinutes:25,done:false},{id:'ordinary-low',text:'Synthetic low task',priority:'low',estMinutes:25,done:false}];
+       await chrome.storage.local.set({hq_tasks:Tasks.data});
+       const busy=await CalendarRepository.addLegacy(dateKey,'HQ plan 17:00–17:30: Synthetic existing commitment');
+       await Schedule.buildTaskPlan();
+       const blocks=Schedule._planDraft.map(item=>({text:item.text,s:item.s,e:item.e}));
+       const message=document.getElementById('schedule-smart-plan-preview').textContent;
+       await Schedule.applyTaskPlan();
+       const receipt=(await chrome.storage.local.get('hq_schedule_plan_undo_v1')).hq_schedule_plan_undo_v1;
+       const later=await CalendarRepository.addLegacy(dateKey,'Synthetic unrelated ordinary event');
+       await Schedule.undoTaskPlan();
+       const kept=(await CalendarRepository.readState()).events[dateKey]||[];
+       await CalendarRepository.undo(later.inverse);await CalendarRepository.undo(busy.inverse);
+       return {blocks,message,inverseCount:receipt?.inverse?.length,kept};
+     });
+     assert.deepEqual(ordinary.blocks,[{text:'Synthetic high task',s:'16:00',e:'16:15'},{text:'Synthetic low task',s:'17:30',e:'17:55'}]);
+     assert.match(ordinary.message,/partial/i);assert.equal(ordinary.inverseCount,2);
+     assert.deepEqual(ordinary.kept,['HQ plan 17:00–17:30: Synthetic existing commitment','Synthetic unrelated ordinary event']);
      await fresh.locator('#schedule-flyout .flyout-close').click();
-     return {...evidence,scope:'Disposable synthetic calendar: preview makes no event writes; stale Apply refused; Schedule Apply persists four plan blocks and Undo; Schedule Undo preserves a later unrelated event. No live account/provider or complete rescheduling acceptance.'};
+     return {...evidence,ordinary,scope:'Disposable synthetic calendar: focused and ordinary Schedule Apply persist event-level Undo; Undo preserves a later unrelated event. Ordinary preview avoids fixed/calendar commitments and labels partial work. No live account/provider or global rescheduling acceptance.'};
    }finally{
      await fresh.close();await worker.evaluate(async({keys,saved})=>{for(const key of keys)if(Object.hasOwn(saved,key))await chrome.storage.local.set({[key]:saved[key]});else await chrome.storage.local.remove(key);},{keys,saved});await page.bringToFront();
    }

@@ -309,7 +309,7 @@ const Schedule = {
     this.profiles["master-v8"] = this.buildMasterV8Profile();
     if (activate) this.activeId = "master-v8";
     await this.saveProfiles();
-    if (activate) await chrome.storage.local.set({ hq_active_schedule_profile: this.activeId });
+    if (activate) await this.saveActiveProfile();
     this.renderProfileSelect();
     this.render();
     if (announce) Wallpaper?.toast?.("Master Timetable v8 synced. Your other profiles were kept.");
@@ -328,7 +328,7 @@ const Schedule = {
     this.activeId = shouldActivateMaster ? "master-v8" : (s.hq_active_schedule_profile && this.profiles[s.hq_active_schedule_profile])
       ? s.hq_active_schedule_profile
       : (Object.keys(this.profiles)[0] || null);
-    if (shouldActivateMaster) await chrome.storage.local.set({ hq_active_schedule_profile: "master-v8", hq_master_v8_activation_done: true });
+    if (shouldActivateMaster) await this.saveActiveProfile({hq_master_v8_activation_done:true});
 
     this._viewDay = SCHEDULE_DAY_KEYS[new Date().getDay()];
 
@@ -359,7 +359,7 @@ const Schedule = {
 
     this.renderProfileSelect();
     this.render();
-    if(s.hq_schedule_plan_summary_v1?.kind==='focused'&&Array.isArray(s.hq_schedule_plan_draft_v1))await this.restorePlanDraft(s);
+    if(['focused','tasks'].includes(s.hq_schedule_plan_summary_v1?.kind)&&Array.isArray(s.hq_schedule_plan_draft_v1))await this.restorePlanDraft(s);
     if(this._planDraft.length || this._planDraftSummary)this.renderTaskPlan();
 
     // The "current block" highlight in Today view depends on the clock,
@@ -369,7 +369,13 @@ const Schedule = {
   },
 
   async saveProfiles() {
-    await chrome.storage.local.set({ hq_schedule_profiles: this.profiles });
+    const profiles=structuredClone(this.profiles);
+    await navigator.locks.request('hq-planning-write',()=>chrome.storage.local.set({hq_schedule_profiles:profiles}));
+  },
+
+  async saveActiveProfile(extra={}) {
+    const values={hq_active_schedule_profile:this.activeId,...extra};
+    await navigator.locks.request('hq-planning-write',()=>chrome.storage.local.set(values));
   },
 
   get active() {
@@ -459,7 +465,7 @@ const Schedule = {
     this.profiles = { [usePrepared ? "regular" : "my-week"]: usePrepared ? structuredClone(SCHEDULE_SEED_REGULAR) : blank };
     this.activeId = Object.keys(this.profiles)[0];
     await this.saveProfiles();
-    await chrome.storage.local.set({ hq_active_schedule_profile: this.activeId });
+    await this.saveActiveProfile();
     this.renderProfileSelect();
     this.render();
     Wallpaper?.toast?.(usePrepared ? "Prepared HQ schedule imported." : "Blank weekly schedule created.");
@@ -468,7 +474,7 @@ const Schedule = {
   async selectProfile(id) {
     if (!this.profiles[id]) return;
     this.activeId = id;
-    await chrome.storage.local.set({ hq_active_schedule_profile: id });
+    await this.saveActiveProfile();
     this._editingIndex = null;
     this.render();
   },
@@ -612,10 +618,10 @@ const Schedule = {
     const summaryText=this.focusedPlanSummaryText();
     const remaining=this._planDraftSummary?.unscheduled||[];
     const warning=summaryText?`<li class="empty-state">${escapeHtml(summaryText)}</li>`:'';
-    const unscheduled=remaining.map(item=>`<li><div><strong>Unscheduled: ${escapeHtml(item.label)}</strong><small>${escapeHtml(String(item.minutes))} minutes still required; no complete session fits this preview.</small></div></li>`).join('');
+    const unscheduled=remaining.map(item=>`<li><div><strong>Unscheduled: ${escapeHtml(item.label)}</strong><small>${escapeHtml(String(item.minutes))} minutes still required${this._planDraftSummary?.kind==='tasks'?'; partial work is not completion.':'; no complete session fits this preview.'}</small></div></li>`).join('');
     panel.classList.remove("hidden");
     if (!this._planDraft.length) {
-      list.innerHTML = warning+unscheduled+'<li class="empty-state">No whole session fits. Free a timetable block or review your requested duration.</li>';
+      list.innerHTML = warning+unscheduled+`<li class="empty-state">${this._planDraftSummary?.kind==='tasks'?'No usable task block fits.':'No whole session fits.'} Free a timetable block or review your requested duration.</li>`;
       document.getElementById("schedule-apply-plan-btn").disabled = true;
       document.getElementById("schedule-plan-capacity").textContent = summaryText||"0 blocks proposed";
       return;
@@ -645,18 +651,10 @@ const Schedule = {
   async applyTaskPlan() {
     if (!this._planDraft.length) return;
     const reviewedDraft=this._planDraft,reviewedSummary=this._planDraftSummary;
-    const entries = this._planDraft.map(item => ({ dateKey: item.dateKey, text: `HQ plan ${item.s}–${item.e}: ${item.text}` }));
-    let result;
-    if(reviewedSummary?.kind==='focused'){
-      await ScriptLoader.load("js/focused-planning.js");
-      if(this._planDraft!==reviewedDraft||this._planDraftSummary!==reviewedSummary)throw new Error('Preview changed. Review it again before applying.');
-      result=await HQFocusedPlanning.apply.call(this);
-    }else result=await CalendarRepository.addLegacyMany(entries);
+    await ScriptLoader.load("js/focused-planning.js");
+    if(this._planDraft!==reviewedDraft||this._planDraftSummary!==reviewedSummary)throw new Error('Preview changed. Review it again before applying.');
+    const result=await HQFocusedPlanning.apply.call(this);
     CalendarRepository.syncCalendar(result);
-    if(reviewedSummary?.kind!=='focused'){
-      if (result.inverse.length) await chrome.storage.local.set({ hq_schedule_plan_undo_v1: { inverse: result.inverse, createdAt: Date.now() } });
-      else await chrome.storage.local.remove("hq_schedule_plan_undo_v1");
-    }
     document.getElementById("schedule-undo-plan-btn").disabled = !result.inverse.length;
     await Calendar.render();
     await Today?.render?.();

@@ -4,9 +4,9 @@ import vm from 'node:vm';
 import {readFileSync} from 'node:fs';
 import {webcrypto} from 'node:crypto';
 const source=readFileSync(new URL('../js/calendar-repository.js',import.meta.url),'utf8');
-function fixture(){
+function fixture(locks){
   const data={},writes=[],hooks={write:async()=>{}};
-  const context=vm.createContext({structuredClone,crypto:webcrypto,Date,chrome:{storage:{local:{async get(keys){return Object.fromEntries(keys.map(key=>[key,structuredClone(data[key])]));},async set(values){await hooks.write(values);writes.push(structuredClone(values));Object.assign(data,structuredClone(values));}}}}});
+  const context=vm.createContext({navigator:{locks},structuredClone,crypto:webcrypto,Date,chrome:{storage:{local:{async get(keys){return Object.fromEntries(keys.map(key=>[key,structuredClone(data[key])]));},async set(values){await hooks.write(values);writes.push(structuredClone(values));Object.assign(data,structuredClone(values));}}}}});
   vm.runInContext(source,context);const repo=vm.runInContext('CalendarRepository',context);
   return {repo,data,writes,hooks};
 }
@@ -128,4 +128,46 @@ test('schedule Undo marker accepts only guarded add-only batches with no caller-
     [guard(0),add('Chapter'),{type:'recordScheduleUndo'},{type:'recordScheduleUndo'}],
   ]){const f=fixture();await assert.rejects(f.repo.transaction(actions),/guarded schedule-add/);assert.equal(f.writes.length,0);assert.deepEqual(f.data,{});}
   const f=fixture();await f.repo.transaction([add('Already present')]);const result=await f.repo.transaction([guard(1),add('Already present'),{type:'recordScheduleUndo'}]);assert.equal(result.inverse.length,0);assert.equal(f.data.hq_schedule_plan_undo_v1,null);
+});
+
+const reviewedProfile={name:'Study',days:{mon:[{t:'Flex study',s:'16:00',e:'17:00'}]}};
+const reviewedBasis='{"days":{"mon":[{"e":"17:00","s":"16:00","t":"Flex study"}]},"name":"Study"}';
+const profileGuard=()=>({type:'assertScheduleProfile',profileId:'study',basis:reviewedBasis});
+function seedProfile(f){f.data.hq_schedule_profiles={study:structuredClone(reviewedProfile)};f.data.hq_active_schedule_profile='study';}
+
+test('profile guard compares fresh canonical content and keeps calendar plus Undo atomic',async()=>{
+  const f=fixture();seedProfile(f);
+  const checked=await f.repo.transaction([guard(0),profileGuard()]);assert.equal(checked.inverse.length,0);assert.equal(f.writes.length,0);
+  const result=await f.repo.transaction([guard(0),profileGuard(),add('Reviewed session'),{type:'recordScheduleUndo'}]);
+  assert.equal(f.writes.length,1);assert.equal(result.inverse.length,1);assert.equal(f.data.hq_schedule_plan_undo_v1.inverse.length,1);
+  await f.repo.addLegacy('2026-11-30','Later unrelated');await f.repo.undo(result.inverse);
+  assert.deepEqual(f.data.hq_calendar_events,{'2026-11-30':['Later unrelated']});
+});
+
+test('profile edit during Calendar lock wait invalidates Apply with zero event or Undo writes',async()=>{
+  const f=fixture(navigator.locks);seedProfile(f);let release,entered;
+  const waiting=new Promise(resolve=>release=resolve),started=new Promise(resolve=>entered=resolve);
+  const editor=navigator.locks.request('hq-planning-write',async()=>{entered();await waiting;f.data.hq_schedule_profiles.study.days.mon[0].s='16:30';});
+  await started;
+  const apply=f.repo.transaction([guard(0),profileGuard(),add('Stale session'),{type:'recordScheduleUndo'}]);
+  release();await editor;const before=structuredClone(f.data);
+  await assert.rejects(apply,/Timetable changed after preview/);assert.deepEqual(f.data,before);assert.equal(f.writes.length,0);
+});
+
+test('active identity and meaningful profile changes reject despite unchanged calendar revision',async()=>{
+  for(const change of [f=>f.data.hq_active_schedule_profile='other',f=>delete f.data.hq_active_schedule_profile,f=>f.data.hq_schedule_profiles.study.name='Changed',f=>f.data.hq_schedule_profiles.study.days.mon[0].e='18:00',f=>f.data.hq_schedule_profiles.study.days.mon.push({s:'18:00',e:'19:00',t:'Job'})]){
+    const f=fixture();seedProfile(f);change(f);const before=structuredClone(f.data);
+    await assert.rejects(f.repo.transaction([guard(0),profileGuard(),add('Not applied'),{type:'recordScheduleUndo'}]),/Timetable changed after preview/);assert.deepEqual(f.data,before);assert.equal(f.writes.length,0);
+  }
+});
+
+test('malformed profile guards or persisted non-JSON profiles reject without writes',async()=>{
+  for(const changes of [{profileId:''},{profileId:'__proto__'},{basis:null},{basis:4},{basis:'x'.repeat(200001)},{extra:true}]){
+    const f=fixture();seedProfile(f);const before=structuredClone(f.data);
+    await assert.rejects(f.repo.transaction([guard(0),{...profileGuard(),...changes},add('Not applied')]));assert.deepEqual(f.data,before);assert.equal(f.writes.length,0);
+  }
+  for(const profile of [null,[],new Date(),{name:undefined},{name:NaN}]){
+    const f=fixture();seedProfile(f);f.data.hq_schedule_profiles.study=profile;const before=structuredClone(f.data);
+    await assert.rejects(f.repo.transaction([guard(0),profileGuard(),add('Not applied')]));assert.deepEqual(f.data,before);assert.equal(f.writes.length,0);
+  }
 });

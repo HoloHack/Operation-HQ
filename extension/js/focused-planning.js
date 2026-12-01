@@ -1,35 +1,51 @@
 // Loaded for plan generation or a saved focused preview; not empty boot.
 const HQFocusedPlanning = {
-  // Existing ordinary planner behavior; focused conflict guards are separate.
+  taskBasis(tasks,ids) {
+    if(!Array.isArray(tasks)||!Array.isArray(ids)||new Set(ids).size!==ids.length)throw new Error('Tasks changed. Rebuild preview.');
+    return HQFocusedPlanning.profileBasis({tasks:ids.map(id=>{
+      const matches=tasks.filter(task=>task?.id===id),task=matches[0];
+      if(matches.length!==1||typeof id!=='string'||!id||typeof task.text!=='string'||!task.text.trim()||task.text.length>450||task.done)throw new Error('Tasks changed. Rebuild preview.');
+      return {id,text:task.text,done:!!task.done,priority:task.priority??null,estMinutes:task.estMinutes??null,venture:task.venture??null,dueAt:task.dueAt??null,created:task.created??null};
+    })});
+  },
+  taskEstimate(task) {
+    const value=Number(task.estMinutes)||25;
+    if(!Number.isSafeInteger(value))throw new Error('Task estimate must use whole minutes. Rebuild preview.');
+    return Math.max(10,value);
+  },
   async buildLegacy() {
     if (!this.active) return;
+    const profileId=this.activeId,profileBasis=HQFocusedPlanning.profileBasis(this.active);
+    const calendar=await CalendarRepository.readState(),busy=HQFocusedPlanning.calendarBusy(calendar);
+    if(this.activeId!==profileId||HQFocusedPlanning.profileBasis(this.active)!==profileBasis)throw new Error('Timetable changed. Rebuild preview.');
     const date = this.planningDate();
-    const dayKey = SCHEDULE_DAY_KEYS[date.getDay()];
     const today = hqLocalDateKey(date) === hqLocalDateKey();
     const nowMinutes = new Date().getHours() * 60 + new Date().getMinutes();
     const phase = this.activePhase(this.active, date);
-    const slots = this.blocksFor(this.active, dayKey, date)
-      .filter(block => this.isFlexibleBlock(block) && (!today || this.toMinutes(block.e) > nowMinutes + 10))
-      .map(block => ({ ...block, availableStart: today ? Math.max(this.toMinutes(block.s), nowMinutes + 5) : this.toMinutes(block.s), end: this.toMinutes(block.e) }))
-      .filter(block => block.end - block.availableStart >= 10);
-    const tasks = Tasks.data.filter(task => !task.done).sort((a, b) => this.priorityScore(b, phase) - this.priorityScore(a, phase));
+    const slots = HQFocusedPlanning.slots.call(this,date,today,nowMinutes,busy[hqLocalDateKey(date)]||[]);
+    const tasks = structuredClone(Tasks.data).filter(task => !task.done).sort((a, b) => this.priorityScore(b, phase) - this.priorityScore(a, phase));
+    const estimate=HQFocusedPlanning.taskEstimate;
     const draft = [];
     for (const slot of slots) {
       const task = tasks.find(candidate => !draft.some(entry => entry.taskId === candidate.id));
       if (!task) break;
-      const duration = Math.min(Math.max(10, Number(task.estMinutes) || 25), slot.end - slot.availableStart);
+      const requestedMinutes=estimate(task),duration=Math.min(requestedMinutes,slot.end-slot.availableStart);
       draft.push({
         id: crypto.randomUUID(), taskId: task.id, text: task.text,
         venture: task.venture || "Task", priority: task.priority || "normal",
         dateKey: hqLocalDateKey(date), s: this.fromMinutes(slot.availableStart), e: this.fromMinutes(slot.availableStart + duration),
-        slot: slot.t, reason: `${task.priority ? `${task.priority} priority · ` : ""}${phase ? phase.label : "active timetable"}`,
+        slot: slot.t, requestedMinutes,partial:duration<requestedMinutes,reason: `${duration<requestedMinutes?`Partial work: ${duration}/${requestedMinutes} min · `:''}${task.priority ? `${task.priority} priority · ` : ""}${phase ? phase.label : "active timetable"}`,
       });
       if (draft.length >= 5) break;
     }
-    this._planDraft = draft;
-    this._planDraftSummary = null;
-    await chrome.storage.local.set({ hq_schedule_plan_draft_v1: draft, hq_schedule_plan_summary_v1:null });
+    const ids=draft.map(item=>item.taskId),taskBasis=HQFocusedPlanning.taskBasis(tasks,ids);
+    const remaining=tasks.map(task=>{const item=draft.find(item=>item.taskId===task.id);return {label:String(task.text||''),minutes:estimate(task)-(item?this.toMinutes(item.e)-this.toMinutes(item.s):0)};}).filter(item=>item.minutes>0);
+    const summary={version:2,kind:'tasks',profileId,profileBasis,calendarRevision:calendar.revision,taskIds:ids,taskBasis,draftBasis:HQFocusedPlanning.profileBasis({draft}),requested:tasks.length,scheduled:draft.length,partial:draft.filter(item=>item.partial).length,remainingCount:remaining.length,remainingMinutes:remaining.reduce((sum,item)=>sum+item.minutes,0),unscheduled:remaining.slice(0,50),dateKey:hqLocalDateKey(date)};
+    if(this.activeId!==profileId||HQFocusedPlanning.profileBasis(this.active)!==profileBasis||HQFocusedPlanning.taskBasis(Tasks.data,ids)!==taskBasis)throw new Error('Timetable or tasks changed. Rebuild preview.');
+    await chrome.storage.local.set({ hq_schedule_plan_draft_v1:draft,hq_schedule_plan_summary_v1:summary });
+    this._planDraft=draft;this._planDraftSummary=summary;
     this.renderTaskPlan(date);
+    return draft;
   },
 
   chapters(chapters) {
@@ -46,6 +62,7 @@ const HQFocusedPlanning = {
   summary() {
     const summary=this._planDraftSummary;
     if(!summary)return '';
+    if(summary.kind==='tasks')return `${summary.scheduled}/${summary.requested} tasks drafted; ${summary.partial} partial work blocks. ${summary.remainingCount} tasks still need ${summary.remainingMinutes} minutes (first 50 shown). Calendar commitments checked; changes require a new preview. Unknown legacy durations block their day. At most 5 blocks; tasks are not marked complete.`;
     return `${summary.scheduled}/${summary.requested} requested sessions drafted at ${summary.sessionMinutes} minutes each; ${summary.unscheduled.length} unscheduled (${summary.unscheduled.reduce((sum,item)=>sum+item.minutes,0)} minutes). Calendar commitments checked at preview; Apply rejects a changed calendar. Unknown legacy durations block their entire day. ${summary.horizonLimited?'Preview limited to 21 days ahead. ':''}At most 10 blocks per preview.`;
   },
   dateValid(value) { return typeof value==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(value)&&Number.isFinite(new Date(`${value}T12:00:00`).getTime())&&hqLocalDateKey(new Date(`${value}T12:00:00`))===value; },
@@ -80,7 +97,9 @@ const HQFocusedPlanning = {
     const draft=saved.hq_schedule_plan_draft_v1,summary=saved.hq_schedule_plan_summary_v1;
     let profileBasis;try{profileBasis=HQFocusedPlanning.profileBasis(this.active);}catch{this._planDraft=[];this._planDraftSummary=null;return;}
     const valid=Array.isArray(draft)&&draft.length<=10&&draft.every(item=>item&&typeof item.text==='string'&&item.text.length<=450&&HQFocusedPlanning.dateValid(item.dateKey)&&HQFocusedPlanning.timeValid(item.s)&&HQFocusedPlanning.timeValid(item.e)&&this.toMinutes(item.s)<this.toMinutes(item.e));
-    const matching=valid&&summary?.version===2&&summary.kind==='focused'&&summary.profileId===this.activeId&&summary.profileBasis===profileBasis&&Number.isInteger(summary.calendarRevision)&&summary.calendarRevision>=0&&HQFocusedPlanning.dateValid(summary.deadline)&&HQFocusedPlanning.dateValid(summary.through)&&Number.isInteger(summary.sessionMinutes)&&summary.sessionMinutes>=10&&summary.sessionMinutes<=180&&Number.isInteger(summary.requested)&&summary.requested>=0&&summary.requested<=31&&summary.scheduled===draft.length&&draft.every(item=>item.dateKey<=summary.deadline&&this.toMinutes(item.e)-this.toMinutes(item.s)===summary.sessionMinutes)&&Array.isArray(summary.unscheduled)&&summary.unscheduled.length===summary.requested-summary.scheduled&&summary.unscheduled.every(item=>item&&typeof item.label==='string'&&item.label.length<=450&&item.minutes===summary.sessionMinutes);
+    const base=valid&&summary?.version===2&&summary.profileId===this.activeId&&summary.profileBasis===profileBasis&&Number.isSafeInteger(summary.calendarRevision)&&summary.calendarRevision>=0&&summary.scheduled===draft.length;
+    let matching=base&&summary.kind==='focused'&&HQFocusedPlanning.dateValid(summary.deadline)&&HQFocusedPlanning.dateValid(summary.through)&&Number.isInteger(summary.sessionMinutes)&&summary.sessionMinutes>=10&&summary.sessionMinutes<=180&&Number.isInteger(summary.requested)&&summary.requested>=0&&summary.requested<=31&&draft.every(item=>item.dateKey<=summary.deadline&&this.toMinutes(item.e)-this.toMinutes(item.s)===summary.sessionMinutes)&&Array.isArray(summary.unscheduled)&&summary.unscheduled.length===summary.requested-summary.scheduled&&summary.unscheduled.every(item=>item&&typeof item.label==='string'&&item.label.length<=450&&item.minutes===summary.sessionMinutes);
+    if(base&&summary.kind==='tasks')try{matching=HQFocusedPlanning.validTasks.call(this,summary,draft)&&HQFocusedPlanning.taskBasis(Tasks.data,summary.taskIds)===summary.taskBasis;}catch{matching=false;}
     this._planDraft=matching?draft:[];this._planDraftSummary=matching?summary:null;
   },
   calendarBusy(state) {
@@ -189,17 +208,28 @@ const HQFocusedPlanning = {
   async apply() {
     const summary=this._planDraftSummary,draft=this._planDraft;
     if(summary?.version!==2||!Number.isInteger(summary.calendarRevision)||summary.calendarRevision<0)throw new Error('Rebuild this older preview before applying.');
+    if(!['focused','tasks'].includes(summary.kind))throw new Error('Rebuild this older preview before applying.');
+    if(summary.kind==='tasks'&&!HQFocusedPlanning.validTasks.call(this,summary,draft))throw new Error('Task preview is invalid. Rebuild preview.');
     if(summary.profileId!==this.activeId||summary.profileBasis!==HQFocusedPlanning.profileBasis(this.active))throw new Error('Timetable changed. Generate another preview.');
-    const stored=await chrome.storage.local.get(['hq_schedule_profiles','hq_active_schedule_profile']);
+    const stored=await chrome.storage.local.get(['hq_schedule_profiles','hq_active_schedule_profile','hq_tasks']);
     if(stored.hq_active_schedule_profile!==summary.profileId||HQFocusedPlanning.profileBasis(stored.hq_schedule_profiles?.[summary.profileId])!==summary.profileBasis)throw new Error('Saved timetable changed. Generate another preview.');
+    if(summary.kind==='tasks'&&(HQFocusedPlanning.taskBasis(Tasks.data,summary.taskIds)!==summary.taskBasis||HQFocusedPlanning.taskBasis(stored.hq_tasks,summary.taskIds)!==summary.taskBasis))throw new Error('Tasks changed. Rebuild preview.');
     const now=new Date(),today=hqLocalDateKey(now),minute=now.getHours()*60+now.getMinutes();
     if(draft.some(item=>!HQFocusedPlanning.dateValid(item.dateKey)||item.dateKey<today||(item.dateKey===today&&this.toMinutes(item.s)<=minute)))throw new Error('A proposed session has already started. Generate another preview.');
     const calendar=await CalendarRepository.readState();
     if(calendar.revision!==summary.calendarRevision)throw new Error('Calendar changed. Generate another preview.');
     if(summary.profileId!==this.activeId||summary.profileBasis!==HQFocusedPlanning.profileBasis(this.active))throw new Error('Timetable changed. Generate another preview.');
     if(this._planDraft!==draft||this._planDraftSummary!==summary)throw new Error('Preview changed. Review it again before applying.');
+    if(summary.kind==='tasks'&&HQFocusedPlanning.taskBasis(Tasks.data,summary.taskIds)!==summary.taskBasis)throw new Error('Tasks changed. Rebuild preview.');
+    if(summary.kind==='tasks'&&!HQFocusedPlanning.validTasks.call(this,summary,draft))throw new Error('Task preview changed. Rebuild preview.');
     const entries=draft.map(item=>({type:'addLegacy',dateKey:item.dateKey,text:`HQ plan ${item.s}–${item.e}: ${item.text}`,dedupe:true}));
-    return CalendarRepository.transaction([{type:'assertRevision',revision:summary.calendarRevision},...entries,{type:'recordScheduleUndo'}]);
+    return CalendarRepository.transaction([{type:'assertRevision',revision:summary.calendarRevision},{type:'assertScheduleProfile',profileId:summary.profileId,basis:summary.profileBasis},...entries,{type:'recordScheduleUndo'}]);
+  },
+
+  validTasks(summary,draft) {
+    let tasks;try{tasks=JSON.parse(summary.taskBasis).tasks;}catch{return false;}
+    if(!Array.isArray(tasks)||!Array.isArray(draft)||tasks.length!==draft.length||draft.some((item,index)=>!item||item.taskId!==tasks[index]?.id||item.text!==tasks[index].text||item.requestedMinutes!==HQFocusedPlanning.taskEstimate(tasks[index])))return false;
+    return Array.isArray(draft)&&draft.length<=5&&summary.draftBasis===HQFocusedPlanning.profileBasis({draft})&&HQFocusedPlanning.dateValid(summary.dateKey)&&Array.isArray(summary.taskIds)&&summary.taskIds.length===draft.length&&draft.every((item,index)=>item&&item.taskId===summary.taskIds[index]&&typeof item.text==='string'&&item.text.length<=450&&item.dateKey===summary.dateKey&&HQFocusedPlanning.timeValid(item.s)&&HQFocusedPlanning.timeValid(item.e)&&this.toMinutes(item.e)>this.toMinutes(item.s)&&Number.isFinite(item.requestedMinutes)&&item.requestedMinutes>=10&&this.toMinutes(item.e)-this.toMinutes(item.s)<=item.requestedMinutes&&item.partial===(this.toMinutes(item.e)-this.toMinutes(item.s)<item.requestedMinutes))&&Number.isSafeInteger(summary.requested)&&summary.requested>=draft.length&&summary.scheduled===draft.length&&Number.isSafeInteger(summary.partial)&&summary.partial===draft.filter(item=>item.partial).length&&Number.isSafeInteger(summary.remainingCount)&&summary.remainingCount>=0&&Number.isFinite(summary.remainingMinutes)&&summary.remainingMinutes>=0&&Array.isArray(summary.unscheduled)&&summary.unscheduled.length<=50&&summary.unscheduled.every(item=>item&&typeof item.label==='string'&&Number.isFinite(item.minutes)&&item.minutes>0);
   },
 
 };

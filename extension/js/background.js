@@ -340,10 +340,14 @@ async function moveSelf(id, parentId, classifiedBookmark) {
 
 // Queue creation events before competing for the shared mutation lock.
 async function sortAutomaticBookmark(entry) {
-  let current;try{[current]=await chrome.bookmarks.get(entry.id);}catch{return {done:true,outcome:'deleted'};}
+  // A rejected Chrome read is not proof of deletion. Let the durable queue
+  // retry API/access failures; onRemoved separately cancels deleted records.
+  const [current]=await chrome.bookmarks.get(entry.id);
+  if(!current)return {done:true,outcome:'deleted'};
   if(!current?.url||current.url!==entry.url||String(current.parentId)!==entry.parentId)return {done:true,outcome:'changed-by-owner'};
   const barId=await getBarId();let ancestor=current.parentId,inside=false;
-  for(let depth=0;ancestor&&depth<32;depth++){if(ancestor===barId){inside=true;break;}try{const [folder]=await chrome.bookmarks.get(ancestor);ancestor=folder?.parentId;}catch{break;}}
+  for(let depth=0;ancestor&&depth<32;depth++){if(ancestor===barId){inside=true;break;}const [folder]=await chrome.bookmarks.get(ancestor);if(!folder)throw Error('Bookmark ancestor could not be verified. Retry automatic sorting.');ancestor=folder.parentId;}
+  if(!inside&&ancestor)throw Error('Bookmark ancestry exceeded the verification limit. No bookmark was moved.');
   if(!inside||Classifier.shouldNeverSort(current.title))return {done:true,outcome:'outside-sort-scope',title:current.title};
   const saved=await chrome.storage.local.get(['hq_learned_domains','hq_bookmark_evidence_v1']);
   const bm={...current,sourcePath:await bookmarkFolderPath(current.parentId,barId)};

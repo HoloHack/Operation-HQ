@@ -1,0 +1,58 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import vm from 'node:vm';
+import {webcrypto} from 'node:crypto';
+const source=name=>fs.readFileSync(new URL('../js/'+name,import.meta.url),'utf8');
+const key=(date=new Date())=>`${date.getFullYear()}-${String(date.getMonth()+1).padStart(2,'0')}-${String(date.getDate()).padStart(2,'0')}`;
+function fixture(blocks=[{s:'16:00',e:'18:00',t:'Flex study'}]){
+ class Clock extends Date{constructor(...args){super(...(args.length?args:['2026-12-02T08:00:00']));}static now(){return new Date('2026-12-02T08:00:00').getTime();}}
+ const data={},writes=[],elements=new Map(),hooks={write:()=>{},read:()=>{},load:()=>{}};
+ const node=id=>{if(!elements.has(id))elements.set(id,{innerHTML:'',textContent:'',disabled:false,classList:{remove(){},add(){}}});return elements.get(id);};
+ const tasks=[{id:'a',text:'Maths practice',priority:'high',estMinutes:25},{id:'b',text:'English review',priority:'low',estMinutes:25}];
+ const storage={async get(keys){await hooks.read(keys);return Object.fromEntries((Array.isArray(keys)?keys:[keys]).filter(key=>Object.hasOwn(data,key)).map(key=>[key,structuredClone(data[key])]));},async set(values){await hooks.write(values);writes.push(structuredClone(values));Object.assign(data,structuredClone(values));},async remove(keys){for(const key of Array.isArray(keys)?keys:[keys])delete data[key];}};
+ const ctx=vm.createContext({Date:Clock,structuredClone,crypto:webcrypto,console,Tasks:{data:tasks},Calendar:{async render(){}},Today:{async render(){}},Wallpaper:{toast(){}},navigator:{locks:{request:(_name,fn)=>fn()}},document:{getElementById:node},hqLocalDateKey:(date=new Clock())=>key(date),escapeHtml:value=>String(value??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;'),chrome:{storage:{local:storage}}});
+ vm.runInContext(source('calendar-repository.js'),ctx);vm.runInContext(source('schedule.js'),ctx);let loaded=false;
+ ctx.ScriptLoader={async load(){await hooks.load();if(!loaded){vm.runInContext(source('focused-planning.js'),ctx);loaded=true;}}};
+ const schedule=vm.runInContext('Schedule',ctx),repo=vm.runInContext('CalendarRepository',ctx);
+ schedule.activeId='test';schedule.profiles.test={name:'Test',days:{wed:blocks}};schedule.blocksFor=()=>blocks;schedule.activePhase=()=>null;
+ const seed=()=>{data.hq_schedule_profiles=structuredClone(schedule.profiles);data.hq_active_schedule_profile='test';data.hq_tasks=structuredClone(tasks);};seed();
+ return {ctx,schedule,repo,tasks,data,writes,hooks,node,seed,build:()=>schedule.buildTaskPlan()};
+}
+test('ordinary planner subtracts fixed and timed Calendar commitments, preserving priority and five-block policy',async()=>{
+ const f=fixture([{s:'16:00',e:'18:00',t:'Flex study'},{s:'16:30',e:'17:00',t:'Fixed lesson'}]);
+ f.data.hq_calendar_details_v2={club:{start:'17:30',end:'18:00',allDay:false,occurrences:[{dateKey:'2026-12-02',text:'Club'}]}};f.data.hq_calendar_events={'2026-12-02':['Club']};
+ const draft=await f.build();assert.deepEqual(Array.from(draft,item=>[item.taskId,item.s,item.e]),[['a','16:00','16:25'],['b','17:00','17:25']]);assert.equal(f.schedule._planDraftSummary.kind,'tasks');assert.equal(f.writes.length,1);assert.equal(f.data.hq_calendar_revision_v1,undefined);
+ const capped=fixture(Array.from({length:7},(_,i)=>({s:`${String(9+i*2).padStart(2,'0')}:00`,e:`${String(9+i*2).padStart(2,'0')}:30`,t:'Flex study'})));capped.tasks.push(...Array.from({length:8},(_,i)=>({id:'t'+i,text:'Task '+i,priority:'low',estMinutes:25})));capped.seed();assert.equal((await capped.build()).length,5);
+});
+test('short slots are visibly partial, never task completion; opaque/all-day dates hold',async()=>{
+ const f=fixture([{s:'16:00',e:'16:10',t:'Flex study'}]);await f.build();assert.equal(f.schedule._planDraft[0].partial,true);assert.match(f.node('schedule-smart-plan-preview').innerHTML,/Partial work: 10\/25 min/);assert.match(f.node('schedule-smart-plan-preview').innerHTML,/partial work is not completion/);assert.equal(f.tasks[0].done,undefined);assert.equal(f.schedule._planDraftSummary.remainingMinutes,40);
+ for(const allDay of [false,true]){const held=fixture();held.data.hq_calendar_events={'2026-12-02':['Busy']};if(allDay)held.data.hq_calendar_details_v2={day:{allDay:true,occurrences:[{dateKey:'2026-12-02',text:'Busy'}]}};assert.equal((await held.build()).length,0);assert.equal(held.node('schedule-apply-plan-btn').disabled,true);}
+});
+test('draft save, read, loader and invalid fractional estimates preserve prior reviewed preview',async()=>{
+ for(const failure of ['save','read','load','fraction']){const f=fixture();await f.build();const draft=f.schedule._planDraft,summary=f.schedule._planDraftSummary,before=structuredClone(f.data),html=f.node('schedule-smart-plan-preview').innerHTML;
+ if(failure==='save')f.hooks.write=()=>{throw Error('Quota');};if(failure==='read')f.hooks.read=()=>{throw Error('Read failed');};if(failure==='load')f.hooks.load=()=>{throw Error('Offline');};if(failure==='fraction')f.tasks[0].estMinutes=25.5;
+ await assert.rejects(f.build());assert.equal(f.schedule._planDraft,draft);assert.equal(f.schedule._planDraftSummary,summary);assert.deepEqual(f.data,before);assert.equal(f.node('schedule-smart-plan-preview').innerHTML,html);}
+});
+test('ordinary Apply rejects changed/completed/removed memory or saved tasks, profiles, calendar and old unguarded previews without writes',async()=>{
+ for(const change of [f=>f.tasks[0].done=true,f=>f.tasks[0].text='Changed',f=>f.data.hq_tasks[0].done=true,f=>f.data.hq_tasks.splice(0,1),f=>f.data.hq_schedule_profiles.test.name='Changed',f=>f.data.hq_active_schedule_profile='other',f=>f.data.hq_calendar_revision_v1=1,f=>f.schedule._planDraftSummary=null]){
+ const f=fixture();await f.build();const draft=f.schedule._planDraft;change(f);const before=structuredClone(f.data),count=f.writes.length;await assert.rejects(f.schedule.applyTaskPlan());assert.equal(f.writes.length,count);assert.deepEqual(f.data,before);assert.equal(f.schedule._planDraft,draft);}
+});
+test('ordinary Apply writes events and durable receipt together; exact Undo preserves later unrelated event',async()=>{
+ const f=fixture();await f.build();await f.schedule.applyTaskPlan();const commit=f.writes.find(write=>Object.hasOwn(write,'hq_calendar_events'));assert.equal(commit.hq_schedule_plan_undo_v1.inverse.length,1);assert.equal(commit.hq_calendar_events['2026-12-02'].length,1);assert.equal(f.schedule._planDraft.length,0);
+ await f.repo.addLegacy('2026-12-02','Later unrelated');await f.schedule.undoTaskPlan();assert.deepEqual(f.data.hq_calendar_events,{'2026-12-02':['Later unrelated']});assert.equal(f.data.hq_schedule_plan_undo_v1,undefined);await f.schedule.applyTaskPlan();assert.deepEqual(f.data.hq_calendar_events,{'2026-12-02':['Later unrelated']});
+});
+test('quota failure at atomic Apply preserves events and previous Undo receipt',async()=>{
+ const f=fixture();await f.build();f.data.hq_schedule_plan_undo_v1={inverse:[{old:true}],createdAt:1};const before=structuredClone(f.data),draft=f.schedule._planDraft;f.hooks.write=values=>{if(Object.hasOwn(values,'hq_calendar_events'))throw Error('Quota');};await assert.rejects(f.schedule.applyTaskPlan(),/Quota/);assert.deepEqual(f.data,before);assert.equal(f.schedule._planDraft,draft);
+});
+test('calendar race after preliminary read is rejected by authority with unrelated event retained',async()=>{
+ const f=fixture();await f.build();const transact=f.repo.transaction.bind(f.repo);let first=true;f.repo.transaction=async actions=>{if(first){first=false;await transact([{type:'addLegacy',dateKey:'2026-12-02',text:'Intervening'}]);}return transact(actions);};await assert.rejects(f.schedule.applyTaskPlan(),/changed/);assert.deepEqual(f.data.hq_calendar_events,{'2026-12-02':['Intervening']});assert.equal(f.schedule._planDraft.length,1);
+});
+test('newer preview during loader aborts old Apply; newer preview during commit remains visible',async()=>{
+ const before=fixture();await before.build();before.hooks.load=async()=>{before.hooks.load=()=>{};await before.build();};await assert.rejects(before.schedule.applyTaskPlan(),/Preview changed/);assert.equal(before.data.hq_calendar_events,undefined);
+ const during=fixture();await during.build();const old=during.schedule._planDraft,transaction=during.repo.transaction.bind(during.repo);during.repo.transaction=async actions=>{const result=await transaction(actions);await during.build();return result;};await during.schedule.applyTaskPlan();assert.notEqual(during.schedule._planDraft,old);assert.equal(during.schedule._planDraftSummary.kind,'tasks');
+});
+test('ordinary restore matches reordered profile keys and rejects corrupted row content or summary metadata',async()=>{
+ const f=fixture();await f.build();const saved=structuredClone(f.data);f.schedule.profiles.test={days:{wed:f.schedule.profiles.test.days.wed},name:'Test'};f.schedule._planDraft=[];await f.schedule.restorePlanDraft(saved);assert.equal(f.schedule._planDraft.length,1);
+ for(const mutate of [value=>value.hq_schedule_plan_draft_v1[0].text='Not the task',value=>value.hq_schedule_plan_draft_v1[0].requestedMinutes=100,value=>value.hq_schedule_plan_summary_v1.taskIds=['missing']]){const copy=structuredClone(saved);mutate(copy);await f.schedule.restorePlanDraft(copy);assert.equal(f.schedule._planDraft.length,0);}
+});

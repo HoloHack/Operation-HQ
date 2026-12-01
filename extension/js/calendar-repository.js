@@ -13,10 +13,6 @@ const CalendarRepository = {
   REVISION_KEY: "hq_calendar_revision_v1",
   _writeQueue: Promise.resolve(),
 
-  validMap(value) {
-    return value && typeof value === "object" && !Array.isArray(value) ? value : {};
-  },
-
   isAuthority() {
     return typeof document === "undefined" || typeof chrome.runtime?.sendMessage !== "function";
   },
@@ -116,7 +112,7 @@ const CalendarRepository = {
       if (!Number.isSafeInteger(action.revision) || action.revision < 0 || action.revision !== state.revision) throw new Error("Calendar changed after preview. Generate another preview before applying.");
       return [];
     }
-    if (action.type === "recordScheduleUndo") return [];
+    if (["recordScheduleUndo","assertScheduleProfile"].includes(action.type)) return [];
 
     if (action.type === "upsertEvent") {
       const event = structuredClone(action.event || {});
@@ -185,13 +181,26 @@ const CalendarRepository = {
     const run = async () => {
       if (!Array.isArray(actions) || actions.length > 250) throw new Error("Calendar transaction requires at most 250 actions. Nothing was changed or truncated.");
       const recordScheduleUndo=actions.some(action=>action?.type==="recordScheduleUndo");
-      if(recordScheduleUndo&&(actions.length<3||actions[0]?.type!=="assertRevision"||actions.at(-1)?.type!=="recordScheduleUndo"||Object.keys(actions.at(-1)).length!==1||!actions.slice(1,-1).every(action=>action?.type==="addLegacy")))throw new Error("Schedule Undo requires a guarded schedule-add batch.");
+      const additions=actions.slice(actions[1]?.type==="assertScheduleProfile"?2:1,-1);
+      if(recordScheduleUndo&&(!additions.length||actions[0]?.type!=="assertRevision"||actions.at(-1)?.type!=="recordScheduleUndo"||Object.keys(actions.at(-1)).length!==1||!additions.every(action=>action?.type==="addLegacy")))throw new Error("Schedule Undo requires a guarded schedule-add batch.");
       const state = await this.readState();
+      for(const action of actions)if(action?.type==="assertScheduleProfile"){
+        this.validateId(action.profileId);
+        if(typeof action.basis!=="string"||action.basis.length>200000||Object.keys(action).length!==3)throw Error("Timetable guard is invalid.");
+        const saved=await chrome.storage.local.get(["hq_schedule_profiles","hq_active_schedule_profile"]),profile=saved.hq_schedule_profiles?.[action.profileId];
+        const canonical=value=>{
+          if(value===null||typeof value==="string"||typeof value==="boolean"||typeof value==="number"&&Number.isFinite(value))return value;
+          if(Array.isArray(value))return Array.from(value,canonical);
+          if(value&&Object.prototype.toString.call(value)==="[object Object]")return Object.fromEntries(Object.keys(value).sort().map(key=>[key,canonical(value[key])]));
+          throw Error("Saved timetable is invalid.");
+        };
+        if(!profile||Array.isArray(profile)||saved.hq_active_schedule_profile!==action.profileId||JSON.stringify(canonical(profile))!==action.basis)throw Error("Timetable changed after preview. Rebuild preview.");
+      }
       const inverse = [];
       for (const action of actions) {
         inverse.unshift(...this.applyAction(state, action));
       }
-      if (actions.length && actions.every(action => action?.type === "assertRevision")) return { state, inverse };
+      if (actions.length && actions.every(action => ["assertRevision","assertScheduleProfile"].includes(action?.type))) return { state, inverse };
       if (state.revision === Number.MAX_SAFE_INTEGER) throw new Error("Calendar revision limit reached. Existing data was kept.");
       state.revision += 1;
       await chrome.storage.local.set({
