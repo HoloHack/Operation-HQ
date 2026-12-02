@@ -51,6 +51,23 @@ test('explicit deletion cancellation clears failed work and restart does not res
  f.advance(60001);await f.restart().wake();assert.equal(f.data[f.queue.key].length,0);assert.equal(f.moves.length,0);
  const confirmed=automaticFixture();confirmed.ctx.chrome.bookmarks.get=async()=>[];await confirmed.queue.enqueue('a',confirmed.classified);assert.equal(confirmed.data[confirmed.queue.key].length,0);assert.equal(confirmed.data[confirmed.queue.statusKey].lastOutcome.outcome,'deleted');
 });
+test('actual folder removal listener clears nested deleted work from its single Chrome event',async()=>{
+ const f=automaticFixture(),cleared=[];let removed;
+ Object.assign(f.ctx,{BookmarkAutomation:f.queue,safely:(_label,handler)=>handler,clearBookmarkDecision:async id=>cleared.push(id)});
+ f.ctx.chrome.bookmarks.onRemoved={addListener:handler=>{removed=handler;}};
+ vm.runInContext(source.slice(source.indexOf('chrome.bookmarks.onRemoved.addListener'),source.indexOf('// --- Idea Radar')),f.ctx);
+ f.data[f.queue.key]=['child','deep','unrelated'].map(id=>({id,url:'https://example.org/'+id,parentId:'folder',version:1,attempts:3,nextAt:null}));
+ await removed('folder',{node:{id:'folder',children:[{id:'child',parentId:'folder',url:'https://example.org/child'},{id:'nested',parentId:'folder',children:[{id:'deep',parentId:'nested',url:'https://example.org/deep'}]}]}});
+ assert.deepEqual(Array.from(f.data[f.queue.key],entry=>entry.id),['unrelated']);assert.deepEqual(cleared,['folder']);assert.equal(f.data[f.queue.statusKey].needsEvidence,1);
+ await f.restart().wake();assert.deepEqual(Array.from(f.data[f.queue.key],entry=>entry.id),['unrelated']);assert.equal(f.moves.length,0);
+});
+test('actual removal listener without subtree metadata cancels only its verified root',async()=>{
+ const f=automaticFixture();let removed;
+ Object.assign(f.ctx,{BookmarkAutomation:f.queue,safely:(_label,handler)=>handler,clearBookmarkDecision:async()=>{}});f.ctx.chrome.bookmarks.onRemoved={addListener:handler=>{removed=handler;}};
+ vm.runInContext(source.slice(source.indexOf('chrome.bookmarks.onRemoved.addListener'),source.indexOf('// --- Idea Radar')),f.ctx);
+ f.data[f.queue.key]=['folder','child'].map(id=>({id,url:'https://example.org/'+id,parentId:'folder',version:1,attempts:3,nextAt:null}));
+ await removed('folder');assert.deepEqual(Array.from(f.data[f.queue.key],entry=>entry.id),['child']);
+});
 test('worker persists prepared intent then applied acknowledgement before committing Undo',async()=>{const f=fixture();await f.move();assert.equal(f.writes[0].hq_bookmark_pending_v1.moves[0].phase,'prepared');assert.equal(f.writes[1].hq_bookmark_pending_v1.moves[0].phase,'applied');assert.equal(f.data.hq_bookmark_undo_v2[0].moves[0].phase,'applied');assert.equal(f.data.hq_bookmark_pending_v1,null);});
 test('worker ack failure retains uncertain prepared intent after actual native move',async()=>{const f=fixture();f.hook(async(_v,count)=>{if(count===1)throw Error('ack quota');});await assert.rejects(f.move(),/ack quota/);assert.equal(f.node.parentId,'to');assert.equal(f.data.hq_bookmark_pending_v1.moves[0].phase,'prepared');assert.equal(f.data.hq_bookmark_undo_v2,undefined);});
 test('worker final commit failure retains applied recovery instead of dropping it',async()=>{const f=fixture();f.hook(async(_v,count)=>{if(count===2)throw Error('commit quota');});await assert.rejects(f.move(),/commit quota/);assert.equal(f.data.hq_bookmark_pending_v1.moves[0].phase,'applied');});

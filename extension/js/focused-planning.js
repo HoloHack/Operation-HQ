@@ -1,5 +1,28 @@
 // Loaded for plan generation or a saved focused preview; not empty boot.
 const HQFocusedPlanning = {
+  previewWrite(run) { return navigator.locks.request('hq-schedule-preview',run); },
+  async publish(draft,summary,date) {
+    return HQFocusedPlanning.previewWrite(async()=>{
+      await chrome.storage.local.set({hq_schedule_plan_draft_v1:draft,hq_schedule_plan_summary_v1:summary});
+      this._planDraft=draft;this._planDraftSummary=summary;
+      this.renderTaskPlan(date);
+    });
+  },
+  async dismiss(draft,summary) {
+    return HQFocusedPlanning.previewWrite(async()=>{
+      if(draft){
+        if(this._planDraft!==draft||this._planDraftSummary!==summary)return false;
+        const saved=await chrome.storage.local.get(['hq_schedule_plan_draft_v1','hq_schedule_plan_summary_v1']);
+        try{
+          if(HQFocusedPlanning.profileBasis({draft:saved.hq_schedule_plan_draft_v1,summary:saved.hq_schedule_plan_summary_v1})!==HQFocusedPlanning.profileBasis({draft,summary}))return false;
+        }catch{return false;}
+      }
+      await chrome.storage.local.remove(['hq_schedule_plan_draft_v1','hq_schedule_plan_summary_v1']);
+      this._planDraft=[];this._planDraftSummary=null;
+      document.getElementById('schedule-smart-plan').classList.add('hidden');
+      return true;
+    });
+  },
   taskBasis(tasks,ids) {
     if(!Array.isArray(tasks)||!Array.isArray(ids)||new Set(ids).size!==ids.length)throw new Error('Tasks changed. Rebuild preview.');
     return HQFocusedPlanning.profileBasis({tasks:ids.map(id=>{
@@ -42,9 +65,7 @@ const HQFocusedPlanning = {
     const remaining=tasks.map(task=>{const item=draft.find(item=>item.taskId===task.id);return {label:String(task.text||''),minutes:estimate(task)-(item?this.toMinutes(item.e)-this.toMinutes(item.s):0)};}).filter(item=>item.minutes>0);
     const summary={version:2,kind:'tasks',profileId,profileBasis,calendarRevision:calendar.revision,taskIds:ids,taskBasis,draftBasis:HQFocusedPlanning.profileBasis({draft}),requested:tasks.length,scheduled:draft.length,partial:draft.filter(item=>item.partial).length,remainingCount:remaining.length,remainingMinutes:remaining.reduce((sum,item)=>sum+item.minutes,0),unscheduled:remaining.slice(0,50),dateKey:hqLocalDateKey(date)};
     if(this.activeId!==profileId||HQFocusedPlanning.profileBasis(this.active)!==profileBasis||HQFocusedPlanning.taskBasis(Tasks.data,ids)!==taskBasis)throw new Error('Timetable or tasks changed. Rebuild preview.');
-    await chrome.storage.local.set({ hq_schedule_plan_draft_v1:draft,hq_schedule_plan_summary_v1:summary });
-    this._planDraft=draft;this._planDraftSummary=summary;
-    this.renderTaskPlan(date);
+    await HQFocusedPlanning.publish.call(this,draft,summary,date);
     return draft;
   },
 
@@ -197,10 +218,7 @@ const HQFocusedPlanning = {
     }
     const summary={version:2,kind:'focused',profileId,profileBasis,calendarRevision:calendar.revision,requested:units.length,scheduled:draft.length,sessionMinutes:safeMinutes,deadline,through:hqLocalDateKey(last),horizonLimited:finalDate>horizon,unscheduled:units.slice(unitIndex).map(unit=>({label:unit.label,minutes:safeMinutes}))};
     if(this.activeId!==profileId||HQFocusedPlanning.profileBasis(this.active)!==profileBasis)throw new Error('Timetable changed. Generate another preview.');
-    await chrome.storage.local.set({ hq_schedule_plan_draft_v1:draft, hq_schedule_plan_summary_v1:summary });
-    this._planDraft = draft;
-    this._planDraftSummary=summary;
-    this.renderTaskPlan(start);
+    await HQFocusedPlanning.publish.call(this,draft,summary,start);
     Wallpaper?.toast?.(this.focusedPlanSummaryText());
     return draft;
   },

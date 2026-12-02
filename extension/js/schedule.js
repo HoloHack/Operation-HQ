@@ -641,11 +641,9 @@ const Schedule = {
     return Number.isNaN(date.getTime()) ? String(dateKey || "") : date.toLocaleDateString([], { weekday:"short", month:"short", day:"numeric" });
   },
 
-  async dismissTaskPlan() {
-    await chrome.storage.local.remove(["hq_schedule_plan_draft_v1","hq_schedule_plan_summary_v1"]);
-    this._planDraft = [];
-    this._planDraftSummary = null;
-    document.getElementById("schedule-smart-plan").classList.add("hidden");
+  async dismissTaskPlan(draft,summary) {
+    await ScriptLoader.load("js/focused-planning.js");
+    return HQFocusedPlanning.dismiss.call(this,draft,summary);
   },
 
   async applyTaskPlan() {
@@ -659,7 +657,7 @@ const Schedule = {
     await Calendar.render();
     await Today?.render?.();
     Wallpaper?.toast?.(result.inverse.length ? `${result.inverse.length} reviewed task block${result.inverse.length === 1 ? "" : "s"} added to your calendar.` : "Those task blocks were already on the calendar; nothing was duplicated.");
-    if(this._planDraft===reviewedDraft&&this._planDraftSummary===reviewedSummary)await this.dismissTaskPlan();
+    await this.dismissTaskPlan(reviewedDraft,reviewedSummary);
   },
 
   async undoTaskPlan() {

@@ -1483,10 +1483,11 @@ function wireDataBackup() {
 async function restoreApprovedWorkspaceBackup(approved) {
   return navigator.locks.request("hq-planning-write",async()=>{
     const revisionKey=CalendarRepository.REVISION_KEY;
-    const saved=await chrome.storage.local.get(["hq_planning_pair_v2",revisionKey]);
+    const saved=await chrome.storage.local.get(["hq_planning_pair_v2",revisionKey,CalendarRepository.EVENTS_KEY,CalendarRepository.DETAILS_KEY,CalendarRepository.IDS_KEY]);
     if(saved.hq_planning_pair_v2)throw new Error("Disconnect paired planning before restoring a workspace backup.");
     const values={...approved};
     if([CalendarRepository.EVENTS_KEY,CalendarRepository.DETAILS_KEY,CalendarRepository.IDS_KEY].some(key=>Object.hasOwn(values,key))){
+      BackupPolicy.validateCalendar({...saved,...values});
       const revision=saved[revisionKey]===undefined?0:saved[revisionKey];
       if(!Number.isSafeInteger(revision)||revision<0||revision>=Number.MAX_SAFE_INTEGER)throw new Error("Calendar revision is invalid. Restore stopped without changing data.");
       values[revisionKey]=revision+1;

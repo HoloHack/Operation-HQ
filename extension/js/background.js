@@ -421,8 +421,8 @@ chrome.bookmarks.onMoved.addListener(safely("Bookmark learning", async (id, move
   });
 }));
 
-chrome.bookmarks.onRemoved.addListener(safely("Bookmark decision cleanup", async id => {
-  await BookmarkAutomation.cancel(id);
+chrome.bookmarks.onRemoved.addListener(safely("Bookmark decision cleanup", async (id,removeInfo) => {
+  await BookmarkAutomation.cancel(id,removeInfo?.node);
   await clearBookmarkDecision(id);
 }));
 

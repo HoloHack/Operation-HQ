@@ -546,8 +546,25 @@ try{
      assert.deepEqual(ordinary.blocks,[{text:'Synthetic high task',s:'16:00',e:'16:15'},{text:'Synthetic low task',s:'17:30',e:'17:55'}]);
      assert.match(ordinary.message,/partial/i);assert.equal(ordinary.inverseCount,2);
      assert.deepEqual(ordinary.kept,['HQ plan 17:00–17:30: Synthetic existing commitment','Synthetic unrelated ordinary event']);
+     await fresh.evaluate(async()=>{
+       const tomorrow=new Date();tomorrow.setDate(tomorrow.getDate()+1);
+       await Schedule.buildFocusedPlan({subject:'Maths',chapters:{values:[11]},deadline:hqLocalDateKey(tomorrow),minutes:25});
+       globalThis.__reviewedPreviewPair={draft:Schedule._planDraft,summary:Schedule._planDraftSummary};
+     });
+     const otherPreview=await context.newPage();let newerPreviewPreserved=false;
+     try{
+       await otherPreview.goto(base+'newtab.html');await otherPreview.waitForFunction(()=>document.body?.classList.contains('app-ready'));
+       await otherPreview.evaluate(async()=>{const tomorrow=new Date();tomorrow.setDate(tomorrow.getDate()+1);await Schedule.buildFocusedPlan({subject:'Maths',chapters:{values:[12]},deadline:hqLocalDateKey(tomorrow),minutes:25});});
+       newerPreviewPreserved=await fresh.evaluate(async()=>{
+         const old=globalThis.__reviewedPreviewPair;
+         const removed=await Schedule.dismissTaskPlan(old.draft,old.summary);
+         const saved=await chrome.storage.local.get('hq_schedule_plan_draft_v1');
+         return removed===false&&saved.hq_schedule_plan_draft_v1?.length===1&&saved.hq_schedule_plan_draft_v1[0].text==='Maths · Chapter 12';
+       });
+     }finally{await otherPreview.close();}
+     assert.equal(newerPreviewPreserved,true);
      await fresh.locator('#schedule-flyout .flyout-close').click();
-     return {...evidence,ordinary,scope:'Disposable synthetic calendar: focused and ordinary Schedule Apply persist event-level Undo; Undo preserves a later unrelated event. Ordinary preview avoids fixed/calendar commitments and labels partial work. No live account/provider or global rescheduling acceptance.'};
+     return {...evidence,ordinary,newerPreviewPreserved,scope:'Disposable synthetic calendar: focused and ordinary Apply/Undo preserve unrelated events; older-page conditional dismissal preserves a newer second-page preview. No live account/provider or global rescheduling acceptance.'};
    }finally{
      await fresh.close();await worker.evaluate(async({keys,saved})=>{for(const key of keys)if(Object.hasOwn(saved,key))await chrome.storage.local.set({[key]:saved[key]});else await chrome.storage.local.remove(key);},{keys,saved});await page.bringToFront();
    }

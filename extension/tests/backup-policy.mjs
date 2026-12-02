@@ -14,3 +14,15 @@ test('valid exported identifiers round-trip while legacy missing rows and short 
   const exported=policy.select(data),result=policy.restore({format:'operation-hq-workspace',version:1,data:JSON.parse(JSON.stringify(exported))});assert.equal(JSON.stringify(result),JSON.stringify(data));
  }
 });
+test('details-only and full backups reject non-plain Calendar maps before cleaning or writing',()=>{
+ let writes=0;const write=input=>{const approved=policy.restore(input);writes++;return approved;};
+ for(const details of [null,[],42,'bad',new Date(),new Map(),Object.create({inherited:true})])for(const full of [false,true]){
+  const data={hq_calendar_details_v2:details};if(full){data.hq_calendar_events={'2026-12-02':['Valid']};data.hq_calendar_entry_ids_v1={};}assert.throws(()=>write(data),/Calendar backup/);
+ }
+ for(const occurrences of [[null],[{}],[{dateKey:'2026-02-30',text:'Bad date'}],[{dateKey:'2026-12-02',text:42}]])assert.throws(()=>write({hq_calendar_details_v2:{event:{occurrences}}}),/Calendar backup/);
+ assert.equal(writes,0);
+});
+test('valid Calendar details and optional legacy collections round-trip without fabricated data',()=>{
+ const data={hq_calendar_details_v2:{club:{id:'club',start:'16:00',end:'17:00',occurrences:[{dateKey:'2026-12-02',text:'Club'}]}},hq_calendar_events:{'2026-12-02':['Club']}};
+ assert.deepEqual(JSON.parse(JSON.stringify(policy.restore({format:'operation-hq-workspace',data}))),data);assert.equal(JSON.stringify(policy.restore({hq_calendar_details_v2:{}})),JSON.stringify({hq_calendar_details_v2:{}}));
+});

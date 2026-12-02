@@ -10,14 +10,14 @@ function fixture(blocks=[{s:'16:00',e:'18:00',t:'PM flex / study'}],clock='2026-
   class Clock extends Date{constructor(...args){super(...(args.length?args:[clock]));}static now(){return new Date(clock).getTime();}}
   const data={},writes=[],toasts=[],elements=new Map(),loads=[],calendar={revision:0,events:{},details:{},ids:{}},commits=[],hooks={write:()=>{},remove:()=>{},load:()=>{},read:()=>{},commit:()=>{}};let loaded=false;
   const node=id=>{if(!elements.has(id))elements.set(id,{innerHTML:'',textContent:'',disabled:false,classList:{remove(){},add(){}}});return elements.get(id);};
-  const ctx=vm.createContext({Date:Clock,structuredClone,crypto:webcrypto,console,Tasks:{data:[]},Wallpaper:{toast:text=>toasts.push(text)},document:{getElementById:node},hqLocalDateKey:(date=new Clock())=>key(date),escapeHtml:value=>String(value??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;'),chrome:{storage:{local:{async set(values){await hooks.write(values);writes.push(structuredClone(values));Object.assign(data,structuredClone(values));},async remove(keys){await hooks.remove(keys);for(const k of Array.isArray(keys)?keys:[keys])delete data[k];}}}}});
+  const ctx=vm.createContext({Date:Clock,structuredClone,crypto:webcrypto,console,navigator:{locks:navigator.locks},Tasks:{data:[]},Wallpaper:{toast:text=>toasts.push(text)},document:{getElementById:node},hqLocalDateKey:(date=new Clock())=>key(date),escapeHtml:value=>String(value??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;'),chrome:{storage:{local:{async set(values){await hooks.write(values);writes.push(structuredClone(values));Object.assign(data,structuredClone(values));},async remove(keys){await hooks.remove(keys);for(const k of Array.isArray(keys)?keys:[keys])delete data[k];}}}}});
   ctx.CalendarRepository={async readState(){await hooks.read();return structuredClone(calendar);},async transaction(actions){await hooks.commit();if(actions[0].revision!==calendar.revision)throw Error('Calendar changed. Generate another preview.');commits.push(structuredClone(actions));return {state:structuredClone(calendar),inverse:[]};},syncCalendar(){}};ctx.Calendar={async render(){}};ctx.Today={async render(){}};
   ctx.chrome.storage.local.get=async keys=>Object.fromEntries((Array.isArray(keys)?keys:[keys]).filter(key=>Object.hasOwn(data,key)).map(key=>[key,structuredClone(data[key])]));
   vm.runInContext(source,ctx);const schedule=vm.runInContext('Schedule',ctx);
   ctx.ScriptLoader={async load(path){loads.push(path);await hooks.load(path);assert.equal(path,'js/focused-planning.js');if(!loaded){vm.runInContext(helper,ctx);loaded=true;}}};
   schedule.activeId='test';schedule.profiles.test={};schedule.activePhase=()=>null;schedule.blocksFor=(_profile,_day,date)=>typeof blocks==='function'?blocks(key(date)):structuredClone(blocks);
   const build=options=>schedule.buildFocusedPlan({subject:'Maths',chapters:{values:[5,7,8,10]},deadline:'2026-11-30',minutes:25,...options});
-  return {schedule,build,data,writes,toasts,node,hooks,loads,calendar,commits,tasks:ctx.Tasks.data,seedProfile(){data.hq_active_schedule_profile=schedule.activeId;data.hq_schedule_profiles=structuredClone(schedule.profiles);},helperType:()=>vm.runInContext('typeof HQFocusedPlanning',ctx)};
+  return {ctx,schedule,build,data,writes,toasts,node,hooks,loads,calendar,commits,tasks:ctx.Tasks.data,seedProfile(){data.hq_active_schedule_profile=schedule.activeId;data.hq_schedule_profiles=structuredClone(schedule.profiles);},helperType:()=>vm.runInContext('typeof HQFocusedPlanning',ctx)};
 }
 test('packs all four exact requested chapters into one two-hour flex block without calendar writes',async()=>{
   const f=fixture(),draft=await f.build();assert.equal(draft.length,4);assert.deepEqual(Array.from(draft,x=>x.text),[5,7,8,10].map(n=>`Maths · Chapter ${n}`));assert.deepEqual(Array.from(draft,x=>[x.s,x.e]),[['16:00','16:25'],['16:25','16:50'],['16:50','17:15'],['17:15','17:40']]);assert.equal(f.schedule._planDraftSummary.unscheduled.length,0);assert.match(f.schedule.focusPlanMessage(),/4\/4/);assert.match(f.node('schedule-smart-plan-preview').innerHTML,/Calendar commitments checked/);assert.equal(f.writes.length,1);assert.deepEqual(Object.keys(f.writes[0]).sort(),['hq_schedule_plan_draft_v1','hq_schedule_plan_summary_v1']);assert.equal(f.commits.length,0);
@@ -159,4 +159,54 @@ test('ordinary cross-realm and null-prototype plain profile objects remain suppo
   const crossRealm=vm.runInNewContext("({name:'Cross realm',days:{mon:[{s:'16:00',e:'18:00',t:'Flex study'}]}})");
   const nullPrototype=Object.assign(Object.create(null),{name:'Null prototype',days:Object.assign(Object.create(null),{mon:[{s:'16:00',e:'18:00',t:'Flex study'}]})});
   for(const profile of [crossRealm,nullPrototype]){const f=fixture();f.schedule.profiles.test=profile;assert.equal((await f.build()).length,4);assert.equal(f.writes.length,1);}
+});
+
+function gate(){let resolve;const promise=new Promise(done=>{resolve=done;});return {promise,resolve};}
+async function previewWaiter(){for(let attempt=0;attempt<1000;attempt++){if((await navigator.locks.query()).pending.some(lock=>lock.name==='hq-schedule-preview'))return;await new Promise(resolve=>setTimeout(resolve,1));}assert.fail('Preview operation did not wait on the shared lock.');}
+
+test('pending focused or ordinary publication survives an older Apply conditional dismissal',async()=>{
+  for(const kind of ['focused','tasks']){
+    const f=fixture();await f.build();f.seedProfile();f.tasks.push({id:'new-task',text:'New ordinary preview',priority:'high',estMinutes:25});f.data.hq_tasks=structuredClone(f.tasks);
+    const entered=gate(),release=gate();let removals=0;
+    f.hooks.write=async values=>{if(values.hq_schedule_plan_summary_v1?.kind===kind){entered.resolve();await release.promise;}};
+    f.hooks.remove=()=>{removals++;};
+    const newer=kind==='focused'?f.build({chapters:{values:[11]}}):f.schedule.buildTaskPlan();
+    await entered.promise;
+    const applied=f.schedule.applyTaskPlan();
+    try{await previewWaiter();assert.equal(removals,0);}finally{release.resolve();}
+    const expected=await newer;await applied;
+    assert.equal(f.commits.length,1);assert.equal(removals,0);assert.equal(f.schedule._planDraft,expected);assert.equal(f.schedule._planDraftSummary.kind,kind);
+    assert.deepEqual(JSON.parse(JSON.stringify(f.data.hq_schedule_plan_draft_v1)),JSON.parse(JSON.stringify(expected)));
+    assert.equal(f.data.hq_schedule_plan_summary_v1.kind,kind);
+  }
+});
+
+test('new publication queued during older Apply removal appears after removal completes',async()=>{
+  const f=fixture();await f.build();f.seedProfile();const entered=gate(),release=gate();
+  f.hooks.remove=async()=>{entered.resolve();await release.promise;};
+  const applied=f.schedule.applyTaskPlan();await entered.promise;
+  const newer=f.build({chapters:{values:[11]}});
+  try{await previewWaiter();}finally{release.resolve();}
+  await applied;const expected=await newer;
+  assert.equal(f.schedule._planDraft,expected);assert.match(f.data.hq_schedule_plan_draft_v1[0].text,/Chapter 11/);
+  assert.deepEqual(JSON.parse(JSON.stringify(f.schedule._planDraftSummary)),JSON.parse(JSON.stringify(f.data.hq_schedule_plan_summary_v1)));
+});
+
+test('failed older removal releases preview lock and preserves later publication',async()=>{
+  const f=fixture();await f.build();f.seedProfile();const entered=gate(),release=gate();
+  f.hooks.remove=async()=>{entered.resolve();await release.promise;throw Error('Remove quota');};
+  const applied=f.schedule.applyTaskPlan();const refused=assert.rejects(applied,/Remove quota/);await entered.promise;
+  const newer=f.build({chapters:{values:[11]}});
+  try{await previewWaiter();}finally{release.resolve();}
+  await refused;const expected=await newer;
+  assert.equal(f.schedule._planDraft,expected);assert.match(f.data.hq_schedule_plan_draft_v1[0].text,/Chapter 11/);
+});
+
+test('older page Apply cannot remove another page durable preview even with unchanged local references',async()=>{
+  const f=fixture();await f.build();f.seedProfile();const reviewed=f.schedule._planDraft;
+  const other=fixture();await other.build({chapters:{values:[99]}});
+  f.ctx.Calendar.render=async()=>{Object.assign(f.data,structuredClone(other.data));};
+  let removals=0;f.hooks.remove=()=>{removals++;};
+  await f.schedule.applyTaskPlan();
+  assert.equal(removals,0);assert.equal(f.schedule._planDraft,reviewed);assert.match(f.data.hq_schedule_plan_draft_v1[0].text,/Chapter 99/);
 });
