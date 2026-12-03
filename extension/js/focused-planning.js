@@ -48,11 +48,13 @@ const HQFocusedPlanning = {
   },
   taskBasis(tasks,ids) {
     if(!Array.isArray(tasks)||!Array.isArray(ids)||new Set(ids).size!==ids.length)throw new Error('Tasks changed. Rebuild preview.');
-    return HQFocusedPlanning.profileBasis({tasks:ids.map(id=>{
+    const basis=HQFocusedPlanning.profileBasis({tasks:ids.map(id=>{
       const matches=tasks.filter(task=>task?.id===id),task=matches[0];
       if(matches.length!==1||typeof id!=='string'||!id||typeof task.text!=='string'||!task.text.trim()||task.text.length>450||task.done)throw new Error('Tasks changed. Rebuild preview.');
       return {id,text:task.text,done:!!task.done,priority:task.priority??null,estMinutes:task.estMinutes??null,venture:task.venture??null,dueAt:task.dueAt??null,created:task.created??null};
     })});
+    if(basis.length>10000)throw new Error('Selected task details exceed the planning limit. Nothing was changed.');
+    return basis;
   },
   taskEstimate(task) {
     const value=Number(task.estMinutes)||25;
@@ -143,6 +145,7 @@ const HQFocusedPlanning = {
     const valid=Array.isArray(draft)&&draft.length<=10&&draft.every(item=>item&&typeof item.text==='string'&&item.text.length<=450&&HQFocusedPlanning.dateValid(item.dateKey)&&HQFocusedPlanning.timeValid(item.s)&&HQFocusedPlanning.timeValid(item.e)&&this.toMinutes(item.s)<this.toMinutes(item.e));
     const base=valid&&summary?.version===2&&summary.profileId===this.activeId&&summary.profileBasis===profileBasis&&Number.isSafeInteger(summary.calendarRevision)&&summary.calendarRevision>=0&&summary.scheduled===draft.length;
     let matching=base&&summary.kind==='focused'&&HQFocusedPlanning.dateValid(summary.deadline)&&HQFocusedPlanning.dateValid(summary.through)&&Number.isInteger(summary.sessionMinutes)&&summary.sessionMinutes>=10&&summary.sessionMinutes<=180&&Number.isInteger(summary.requested)&&summary.requested>=0&&summary.requested<=31&&draft.every(item=>item.dateKey<=summary.deadline&&this.toMinutes(item.e)-this.toMinutes(item.s)===summary.sessionMinutes)&&Array.isArray(summary.unscheduled)&&summary.unscheduled.length===summary.requested-summary.scheduled&&summary.unscheduled.every(item=>item&&typeof item.label==='string'&&item.label.length<=450&&item.minutes===summary.sessionMinutes);
+    if(matching)try{matching=HQFocusedPlanning.validFocusedTasks(summary,draft)&&(!summary.taskDerived||HQFocusedPlanning.taskBasis(Tasks.data,summary.taskIds)===summary.taskBasis);}catch{matching=false;}
     if(base&&summary.kind==='tasks')try{matching=HQFocusedPlanning.validTasks.call(this,summary,draft)&&HQFocusedPlanning.taskBasis(Tasks.data,summary.taskIds)===summary.taskBasis;}catch{matching=false;}
     this._planDraft=matching?draft:[];this._planDraftSummary=matching?summary:null;
   },
@@ -209,7 +212,8 @@ const HQFocusedPlanning = {
     const chapterUnits = chapterValues.map(chapter => `${subject || "Study"} · Chapter ${chapter}`);
     const terms=String(subject||'study').match(/[a-z0-9]+(?:[+#]+)?/gi)||[];
     const matches=terms.map(term=>new RegExp(`(^|[^a-z0-9+#])${term.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')}(?=$|[^a-z0-9+#])`,'i'));
-    const matchingTasks = (typeof Tasks !== "undefined" ? Tasks.data : [])
+    const taskSnapshot=structuredClone(typeof Tasks !== "undefined" ? Tasks.data : []);
+    const matchingTasks = taskSnapshot
       .filter(task => !task.done && matches.some(pattern=>pattern.test(`${task.text || ""} ${task.venture || ""}`)))
       .slice(0, 8)
       .map(task => ({ label:task.text, taskId:task.id, priority:task.priority || "normal" }));
@@ -218,6 +222,9 @@ const HQFocusedPlanning = {
       : matchingTasks.length
         ? matchingTasks
         : Array.from({ length:6 }, (_, index) => ({ label:`${cleanTitle} · session ${index + 1}`, taskId:null, priority:"high" }));
+    const taskDerived=!chapterUnits.length&&matchingTasks.length>0;
+    const taskIds=taskDerived?units.map(unit=>unit.taskId):null;
+    const taskBasis=taskDerived?HQFocusedPlanning.taskBasis(taskSnapshot,taskIds):null;
     if(units.some(unit=>typeof unit.label!=='string'||unit.label.length>450))throw new Error('Study labels must be at most 450 characters; nothing was truncated.');
     const draft = [];
     let unitIndex = 0;
@@ -242,7 +249,9 @@ const HQFocusedPlanning = {
       }
     }
     const summary={version:2,kind:'focused',profileId,profileBasis,calendarRevision:calendar.revision,requested:units.length,scheduled:draft.length,sessionMinutes:safeMinutes,deadline,through:hqLocalDateKey(last),horizonLimited:finalDate>horizon,unscheduled:units.slice(unitIndex).map(unit=>({label:unit.label,minutes:safeMinutes}))};
+    if(taskDerived)Object.assign(summary,{taskDerived:true,taskIds,taskBasis,draftBasis:HQFocusedPlanning.profileBasis({draft})});
     if(this.activeId!==profileId||HQFocusedPlanning.profileBasis(this.active)!==profileBasis)throw new Error('Timetable changed. Generate another preview.');
+    if(taskDerived&&HQFocusedPlanning.taskBasis(Tasks.data,taskIds)!==taskBasis)throw new Error('Tasks changed. Rebuild preview.');
     await HQFocusedPlanning.publish.call(this,draft,summary,start);
     Wallpaper?.toast?.(this.focusedPlanSummaryText());
     return draft;
@@ -253,20 +262,34 @@ const HQFocusedPlanning = {
     if(summary?.version!==2||!Number.isInteger(summary.calendarRevision)||summary.calendarRevision<0)throw new Error('Rebuild this older preview before applying.');
     if(!['focused','tasks'].includes(summary.kind))throw new Error('Rebuild this older preview before applying.');
     if(summary.kind==='tasks'&&!HQFocusedPlanning.validTasks.call(this,summary,draft))throw new Error('Task preview is invalid. Rebuild preview.');
+    if(summary.kind==='focused'&&!HQFocusedPlanning.validFocusedTasks(summary,draft))throw new Error('Focused task preview needs rebuilding before applying.');
+    const taskBound=summary.kind==='tasks'||summary.taskDerived===true;
     if(summary.profileId!==this.activeId||summary.profileBasis!==HQFocusedPlanning.profileBasis(this.active))throw new Error('Timetable changed. Generate another preview.');
     const stored=await chrome.storage.local.get(['hq_schedule_profiles','hq_active_schedule_profile','hq_tasks']);
     if(stored.hq_active_schedule_profile!==summary.profileId||HQFocusedPlanning.profileBasis(stored.hq_schedule_profiles?.[summary.profileId])!==summary.profileBasis)throw new Error('Saved timetable changed. Generate another preview.');
-    if(summary.kind==='tasks'&&(HQFocusedPlanning.taskBasis(Tasks.data,summary.taskIds)!==summary.taskBasis||HQFocusedPlanning.taskBasis(stored.hq_tasks,summary.taskIds)!==summary.taskBasis))throw new Error('Tasks changed. Rebuild preview.');
+    if(taskBound&&(HQFocusedPlanning.taskBasis(Tasks.data,summary.taskIds)!==summary.taskBasis||HQFocusedPlanning.taskBasis(stored.hq_tasks,summary.taskIds)!==summary.taskBasis))throw new Error('Tasks changed. Rebuild preview.');
     const now=new Date(),today=hqLocalDateKey(now),minute=now.getHours()*60+now.getMinutes();
     if(draft.some(item=>!HQFocusedPlanning.dateValid(item.dateKey)||item.dateKey<today||(item.dateKey===today&&this.toMinutes(item.s)<=minute)))throw new Error('A proposed session has already started. Generate another preview.');
     const calendar=await CalendarRepository.readState();
     if(calendar.revision!==summary.calendarRevision)throw new Error('Calendar changed. Generate another preview.');
     if(summary.profileId!==this.activeId||summary.profileBasis!==HQFocusedPlanning.profileBasis(this.active))throw new Error('Timetable changed. Generate another preview.');
     if(this._planDraft!==draft||this._planDraftSummary!==summary)throw new Error('Preview changed. Review it again before applying.');
-    if(summary.kind==='tasks'&&HQFocusedPlanning.taskBasis(Tasks.data,summary.taskIds)!==summary.taskBasis)throw new Error('Tasks changed. Rebuild preview.');
+    if(taskBound&&HQFocusedPlanning.taskBasis(Tasks.data,summary.taskIds)!==summary.taskBasis)throw new Error('Tasks changed. Rebuild preview.');
     if(summary.kind==='tasks'&&!HQFocusedPlanning.validTasks.call(this,summary,draft))throw new Error('Task preview changed. Rebuild preview.');
+    if(summary.kind==='focused'&&!HQFocusedPlanning.validFocusedTasks(summary,draft))throw new Error('Focused task preview changed. Rebuild preview.');
     const entries=draft.map(item=>({type:'addLegacy',dateKey:item.dateKey,text:`HQ plan ${item.s}–${item.e}: ${item.text}`,dedupe:true}));
-    return CalendarRepository.transaction([{type:'assertRevision',revision:summary.calendarRevision},{type:'assertScheduleProfile',profileId:summary.profileId,basis:summary.profileBasis},...(summary.kind==='tasks'?[{type:'assertScheduleTasks',ids:summary.taskIds,basis:summary.taskBasis}]:[]),...entries,{type:'recordScheduleUndo'}]);
+    return CalendarRepository.transaction([{type:'assertRevision',revision:summary.calendarRevision},{type:'assertScheduleProfile',profileId:summary.profileId,basis:summary.profileBasis},...(taskBound?[{type:'assertScheduleTasks',ids:summary.taskIds,basis:summary.taskBasis}]:[]),...entries,{type:'recordScheduleUndo'}]);
+  },
+
+  validFocusedTasks(summary,draft) {
+    try{
+      const linked=draft.some(item=>item.taskId!==null&&item.taskId!==undefined);
+      if(!summary.taskDerived)return !linked&&!Object.hasOwn(summary,'taskIds')&&!Object.hasOwn(summary,'taskBasis')&&(summary.taskDerived===undefined||summary.taskDerived===false);
+      if(summary.taskDerived!==true||!Array.isArray(summary.taskIds)||!summary.taskIds.length||summary.taskIds.length>8||typeof summary.taskBasis!=='string'||summary.taskBasis.length>10000||summary.draftBasis!==HQFocusedPlanning.profileBasis({draft}))return false;
+      const tasks=JSON.parse(summary.taskBasis).tasks;
+      if(!Array.isArray(tasks)||tasks.length!==summary.requested||tasks.length!==summary.taskIds.length||HQFocusedPlanning.taskBasis(tasks,summary.taskIds)!==summary.taskBasis||draft.length>tasks.length)return false;
+      return draft.every((item,index)=>item.taskId===tasks[index].id&&item.text===tasks[index].text)&&Array.isArray(summary.unscheduled)&&summary.unscheduled.length===tasks.length-draft.length&&summary.unscheduled.every((item,index)=>item.label===tasks[draft.length+index].text&&item.minutes===summary.sessionMinutes);
+    }catch{return false;}
   },
 
   validTasks(summary,draft) {

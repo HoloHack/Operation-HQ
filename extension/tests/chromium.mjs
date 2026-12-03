@@ -261,6 +261,32 @@ try{
    await worker.evaluate(id=>chrome.bookmarks.update(id,{title:'Piano chords and scales lesson'}),vague.id);await waitForSaved(()=>worker.evaluate(id=>chrome.bookmarks.get(id),vague.id),items=>items[0].parentId!==vague.parentId);assert.equal(await worker.evaluate(async id=>{const [b]=await chrome.bookmarks.get(id);return (await chrome.bookmarks.get(b.parentId))[0].title;},vague.id),'Music');
    await page.evaluate(()=>HQPanels.open('bookmarks-flyout'));await page.locator('#bookmark-auto-toggle').uncheck();await page.getByText('Automatic sorting is off. New bookmarks are kept where you save them.',{exact:true}).waitFor();await page.screenshot({path:path.join(output,'bookmark-automation.png')});await page.locator('#bookmarks-flyout .flyout-close').click();return {busyRetry:true,lateTitle:true,noGuesses:true};
  });
+ await check('Native manual corrections learn during recovery without clearing the pending journal',async()=>{
+   const state=await worker.evaluate(async()=>{
+     const keys=['hq_realtime_sort_enabled','hq_bookmark_pending_v1','hq_learned_domains','hq_bookmark_auto_queue_v1','hq_bookmark_automation_status_v1','hq_bookmark_decisions_v1'];
+     const saved=await chrome.storage.local.get(keys);await chrome.storage.local.set({hq_realtime_sort_enabled:false});
+     const bar=(await chrome.bookmarks.getTree())[0].children[0].id;
+     const root=await chrome.bookmarks.create({parentId:bar,title:'School & Academics'});
+     const target=await chrome.bookmarks.create({parentId:root.id,title:'Mathematics'});
+     const intended=await chrome.bookmarks.create({parentId:root.id,title:'Science'});
+     const bookmark=await chrome.bookmarks.create({parentId:bar,title:'Synthetic manual correction',url:'https://example.org/manual-learning-during-recovery'});
+     const journal={id:'synthetic-learning-recovery',kind:'automatic-sort',moves:[{id:bookmark.id,url:bookmark.url,fromParentId:bar,fromIndex:bookmark.index,toParentId:intended.id,phase:'prepared'}]};
+     await chrome.storage.local.set({hq_bookmark_pending_v1:journal});
+     return {keys,saved,root,target,bookmark,journal};
+   });
+   try{
+     await worker.evaluate(({bookmark,target})=>chrome.bookmarks.move(bookmark.id,{parentId:target.id}),state);
+     await waitForSaved(()=>worker.evaluate(async bookmark=>(await chrome.storage.local.get('hq_learned_domains')).hq_learned_domains?.[Classifier.fingerprint(bookmark)],state.bookmark),path=>JSON.stringify(path)===JSON.stringify(['School & Academics','Mathematics']));
+     const pending=await worker.evaluate(async()=>(await chrome.storage.local.get('hq_bookmark_pending_v1')).hq_bookmark_pending_v1);
+     assert.deepEqual(pending,state.journal);
+     return {actualNativeMove:true,ownerCorrectionLearned:true,preparedJournalUnchanged:true,scope:'Synthetic bookmark/native onMoved/actual recovery-aware learning lock; no stubbed learning helper or live owner records.'};
+   }finally{
+     await worker.evaluate(async state=>{
+       await chrome.bookmarks.remove(state.bookmark.id).catch(()=>{});await chrome.bookmarks.removeTree(state.root.id);
+       for(const key of state.keys)if(Object.hasOwn(state.saved,key))await chrome.storage.local.set({[key]:state.saved[key]});else await chrome.storage.local.remove(key);
+     },state);
+   }
+ });
  await check('Heavy AI stays unloaded and measured DOM/JS heap remain bounded',async()=>{
    assert.equal(await page.evaluate(()=>performance.getEntriesByType('resource').some(r=>/webllm-loader|web-llm\.js/.test(r.name))),false);
    const session=await context.newCDPSession(page);await session.send('Performance.enable');const metrics=await session.send('Performance.getMetrics');
@@ -488,7 +514,7 @@ try{
      await fresh.goto(base+'newtab.html');await fresh.waitForFunction(()=>document.body?.classList.contains('app-ready'));
      await fresh.evaluate(()=>HQPanels.open('schedule-flyout'));
      const evidence=await fresh.evaluate(async()=>{
-       const calKeys=['hq_calendar_events','hq_calendar_details_v2','hq_calendar_revision_v1'];
+       const calKeys=['hq_calendar_events','hq_calendar_details_v2','hq_calendar_entry_ids_v1','hq_calendar_revision_v1','hq_schedule_plan_undo_v1'];
        const before=JSON.stringify(await chrome.storage.local.get(calKeys));
        const tomorrow=new Date();tomorrow.setDate(tomorrow.getDate()+1);const deadline=hqLocalDateKey(tomorrow);
        const days=Object.fromEntries(['sun','mon','tue','wed','thu','fri','sat'].map(day=>[day,[]]));
@@ -535,7 +561,7 @@ try{
        await Schedule.buildTaskPlan();
        const blocks=Schedule._planDraft.map(item=>({text:item.text,s:item.s,e:item.e}));
        const message=document.getElementById('schedule-smart-plan-preview').textContent;
-       const calKeys=['hq_calendar_events','hq_calendar_details_v2','hq_calendar_revision_v1'];
+       const calKeys=['hq_calendar_events','hq_calendar_details_v2','hq_calendar_entry_ids_v1','hq_calendar_revision_v1','hq_schedule_plan_undo_v1'];
        const beforeTaskRace=JSON.stringify(await chrome.storage.local.get(calKeys)),reviewedDraft=Schedule._planDraft,reviewedTasks=structuredClone(Tasks.data);
        let release,ready;const acquired=new Promise(resolve=>ready=resolve);
        const hold=navigator.locks.request('hq-planning-write',async()=>{ready();await new Promise(resolve=>release=resolve);await chrome.storage.local.set({hq_tasks:reviewedTasks.map(task=>task.id==='ordinary-high'?{...task,done:true}:task)});});
@@ -562,6 +588,25 @@ try{
      assert.match(ordinary.message,/partial/i);assert.equal(ordinary.inverseCount,2);
      assert.equal(ordinary.taskWriteQueued,true);assert.match(ordinary.taskRaceError,/Tasks changed/i);assert.equal(ordinary.taskRaceNoWrites,true);assert.equal(ordinary.taskRaceKeptPreview,true);
      assert.deepEqual(ordinary.kept,['HQ plan 17:00–17:30: Synthetic existing commitment','Synthetic unrelated ordinary event']);
+     const focusedTaskRace=await fresh.evaluate(async()=>{
+       const tomorrow=new Date();tomorrow.setDate(tomorrow.getDate()+1);
+       const task={id:'focused-linked-task',text:'Maths linked practice',venture:'Maths',priority:'high',estMinutes:25,done:false};
+       Tasks.data=[task];await chrome.storage.local.set({hq_tasks:Tasks.data});
+       await Schedule.buildFocusedPlan({subject:'Maths',deadline:hqLocalDateKey(tomorrow),minutes:25});
+       const reviewed=Schedule._planDraft,keys=['hq_calendar_events','hq_calendar_details_v2','hq_calendar_entry_ids_v1','hq_calendar_revision_v1','hq_schedule_plan_undo_v1'];
+       const before=JSON.stringify(await chrome.storage.local.get(keys));
+       let release,ready;const acquired=new Promise(resolve=>ready=resolve);
+       const hold=navigator.locks.request('hq-planning-write',async()=>{ready();await new Promise(resolve=>release=resolve);await chrome.storage.local.set({hq_tasks:[{...task,done:true}]});});
+       await acquired;let queued=false,result;
+       try{
+         const attempt=Schedule.applyTaskPlan().then(()=>({error:''}),error=>({error:error.message}));
+         const until=Date.now()+5000;
+         while(Date.now()<until){if((await navigator.locks.query()).pending.some(lock=>lock.name==='hq-planning-write')){queued=true;break;}await new Promise(resolve=>setTimeout(resolve,10));}
+         release();await hold;result=await attempt;
+       }finally{release?.();await hold;}
+       return {queued,error:result.error,noCalendarWrites:before===JSON.stringify(await chrome.storage.local.get(keys)),previewPreserved:Schedule._planDraft===reviewed,linkedTaskId:reviewed[0]?.taskId};
+     });
+     assert.equal(focusedTaskRace.queued,true);assert.match(focusedTaskRace.error,/Tasks changed/i);assert.equal(focusedTaskRace.noCalendarWrites,true);assert.equal(focusedTaskRace.previewPreserved,true);assert.equal(focusedTaskRace.linkedTaskId,'focused-linked-task');
      await fresh.evaluate(async()=>{
        const tomorrow=new Date();tomorrow.setDate(tomorrow.getDate()+1);
        await Schedule.buildFocusedPlan({subject:'Maths',chapters:{values:[11]},deadline:hqLocalDateKey(tomorrow),minutes:25});
@@ -580,7 +625,7 @@ try{
      }finally{await otherPreview.close();}
      assert.equal(newerPreviewPreserved,true);
      await fresh.locator('#schedule-flyout .flyout-close').click();
-     return {...evidence,ordinary,newerPreviewPreserved,scope:'Disposable synthetic calendar: focused and ordinary Apply/Undo preserve unrelated events; older-page conditional dismissal preserves a newer second-page preview. No live account/provider or global rescheduling acceptance.'};
+     return {...evidence,ordinary,focusedTaskRace,newerPreviewPreserved,scope:'Disposable synthetic calendar: focused-task and ordinary Apply reject queued selected-task changes; chapter plans stay independent, Apply/Undo preserves unrelated events, older-page dismissal preserves a newer preview. No live account/provider or global rescheduling acceptance.'};
    }finally{
      await fresh.close();await worker.evaluate(async({keys,saved})=>{for(const key of keys)if(Object.hasOwn(saved,key))await chrome.storage.local.set({[key]:saved[key]});else await chrome.storage.local.remove(key);},{keys,saved});await page.bringToFront();
    }

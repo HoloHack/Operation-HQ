@@ -33,6 +33,17 @@ async function withBookmarkLock(operation) {
   });
 }
 
+// Learning only updates correction metadata. It must wait for mutations but
+// must not erase or bypass their recovery journal.
+async function withBookmarkLearningLock(operation) {
+  if (!globalThis.navigator?.locks?.request) throw new Error("Bookmark coordination is unavailable; correction was not learned.");
+  return navigator.locks.request("hq-bookmark-mutations", operation);
+}
+
+function matchesPendingBookmarkMove(journal,id,info) {
+  return journal?.moves?.some(move=>String(move.id)===String(id)&&String(move.fromParentId)===String(info?.oldParentId)&&String(move.toParentId)===String(info?.parentId)&&(!Number.isInteger(move.fromIndex)||move.fromIndex===info?.oldIndex)&&(!Number.isInteger(move.toIndex)||move.toIndex===info?.index));
+}
+
 // The service worker is the sole Context Bus writer. Every tab sends a
 // narrow patch here; commits are serialized inside ContextBus and merge
 // against the newest persisted revision before writing.
@@ -386,14 +397,18 @@ chrome.bookmarks.onMoved.addListener(safely("Bookmark learning", async (id, move
   // Chrome supplies no actor ID. An identical source/destination event is
   // indistinguishable, but unrelated owner moves must never be swallowed.
   if(own&&String(moveInfo?.oldParentId)===own.fromParentId&&String(moveInfo?.parentId)===own.toParentId&&(!Number.isInteger(own.fromIndex)||moveInfo?.oldIndex===own.fromIndex)&&(!Number.isInteger(own.toIndex)||moveInfo?.index===own.toIndex)){selfMovedIds.delete(id);return;}
+  const initial=await chrome.storage.local.get(['hq_bulk_sort_active','hq_bookmark_pending_v1']);
+  if(bulkBookmarkOperationActive(initial.hq_bulk_sort_active)||matchesPendingBookmarkMove(initial.hq_bookmark_pending_v1,id,moveInfo))return;
+  const [expected]=await chrome.bookmarks.get(id);
+  if(!expected?.url||String(expected.parentId)!==String(moveInfo?.parentId))return;
   await BookmarkAutomation.cancel(id); // a later manual move wins
-  return withBookmarkLock(async () => {
-  const { hq_bulk_sort_active } = await chrome.storage.local.get("hq_bulk_sort_active");
-  if (bulkBookmarkOperationActive(hq_bulk_sort_active)) return; // ignore moves happening during a current bulk transaction
+  return withBookmarkLearningLock(async () => {
+  const saved=await chrome.storage.local.get(['hq_bulk_sort_active','hq_bookmark_pending_v1']);
+  if(bulkBookmarkOperationActive(saved.hq_bulk_sort_active)||matchesPendingBookmarkMove(saved.hq_bookmark_pending_v1,id,moveInfo))return;
 
-  let bm;
-  try { [bm] = await chrome.bookmarks.get(id); } catch { return; }
-  if (!bm.url) return; // folder move, not a bookmark — not learnable
+  const [bm]=await chrome.bookmarks.get(id);
+  const unchanged=node=>node?.url===expected.url&&node.title===expected.title&&String(node.parentId)===String(expected.parentId);
+  if(!unchanged(bm))return;
 
   // walk up to build the (root, subfolder) path relative to the bar
   const barId = await getBarId();
@@ -406,7 +421,7 @@ chrome.bookmarks.onMoved.addListener(safely("Bookmark learning", async (id, move
     cur = parent;
     if (path.length > 3) break; // safety cap, avoid runaway loops on odd trees
   }
-  if (!path.length) return; // moved to bar root, not a meaningful category
+  if (!path.length||String(cur.parentId)!==String(barId)) return;
 
   // Manual learning is intentionally limited to the same curated taxonomy
   // as automatic sorting. Dragging into a personal folder, a deep hierarchy,
@@ -414,8 +429,9 @@ chrome.bookmarks.onMoved.addListener(safely("Bookmark learning", async (id, move
   const validatedPath = Classifier.normalizePath(path, { allowOperational: false });
   if (!validatedPath) return;
 
-  const domain = Classifier.domainOf(bm.url);
   const { hq_learned_domains } = await chrome.storage.local.get("hq_learned_domains");
+  const [latest]=await chrome.bookmarks.get(id);
+  if(!unchanged(latest))return;
   const map = hq_learned_domains || {};
   // Learn the specific site/path fingerprint, never a whole platform. A
   // GitHub AI repo, YouTube maths lesson and TikTok message handoff can all

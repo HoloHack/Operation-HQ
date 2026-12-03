@@ -23,9 +23,10 @@ function automaticFixture(){
 function learningListener(f){
  let handler;const cleared=[];
  const nativeGet=f.ctx.chrome.bookmarks.get;
- f.ctx.chrome.bookmarks.get=async id=>id==='manual'?[{id:'manual',title:'Mathematics',parentId:'school'}]:id==='school'?[{id:'school',title:'School & Academics',parentId:'bar'}]:nativeGet(id);
+ f.ctx.chrome.bookmarks.get=async id=>['manual','to'].includes(id)?[{id,title:'Mathematics',parentId:'school'}]:id==='school'?[{id:'school',title:'School & Academics',parentId:'bar'}]:nativeGet(id);
  f.ctx.chrome.bookmarks.onMoved={addListener:fn=>handler=fn};
- Object.assign(f.ctx,{safely:(_label,fn)=>fn,BookmarkAutomation:f.queue,withBookmarkLock:async fn=>fn(),bulkBookmarkOperationActive:()=>false,getBarId:async()=>'bar',Classifier:{normalizePath:path=>path.length===2&&path[0]==='School & Academics'&&path[1]==='Mathematics'?path:null,domainOf:()=>'',fingerprint:()=> 'resource:a'},clearBookmarkDecision:async id=>cleared.push(id)});
+ Object.assign(f.ctx,{navigator,safely:(_label,fn)=>fn,BookmarkAutomation:f.queue,getBarId:async()=>'bar',Classifier:{normalizePath:path=>path.length===2&&path[0]==='School & Academics'&&path[1]==='Mathematics'?path:null,domainOf:()=>'',fingerprint:()=> 'resource:a'},clearBookmarkDecision:async id=>cleared.push(id)});
+ vm.runInContext(source.slice(source.indexOf('async function withBookmarkLock('),source.indexOf('// The service worker is the sole Context Bus writer.'))+source.slice(source.indexOf('function bulkBookmarkOperationActive('),source.indexOf('async function recordBackgroundError(')),f.ctx);
  vm.runInContext(source.slice(source.indexOf('chrome.bookmarks.onMoved.addListener'),source.indexOf('chrome.bookmarks.onRemoved.addListener')),f.ctx);
  return {handler,cleared};
 }
@@ -38,12 +39,40 @@ test('a manual correction after a rejected automatic move still cancels queued w
  f.node.parentId='manual';await listener.handler('a',{oldParentId:'from',parentId:'manual',oldIndex:2,index:0});
  assert.equal(f.data[f.queue.key].length,0);assert.deepEqual(Array.from(f.data.hq_learned_domains['resource:a']),['School & Academics','Mathematics']);assert.deepEqual(listener.cleared,['a']);
  assert.equal(f.data.hq_bookmark_pending_v1.moves[0].phase,'prepared','Manual correction must not turn uncertain HQ intent into confirmed Undo');
+ let mutated=false;await f.ctx.withBookmarkLock(async()=>{mutated=true;});assert.equal(mutated,false,'Learning must not relax the interrupted-mutation gate');
+});
+test('contended actual learning waits and rejects resource changes before recording a correction',async()=>{
+ for(const edit of [null,{url:'https://example.org/replaced'},{title:'Different resource'},{parentId:'elsewhere'}]){
+  const f=automaticFixture(),listener=learningListener(f);f.node.parentId='manual';
+  let release,ready;const acquired=new Promise(resolve=>ready=resolve);
+  const hold=navigator.locks.request('hq-bookmark-mutations',async()=>{ready();await new Promise(resolve=>release=resolve);});await acquired;
+  let learning;try{
+   learning=listener.handler('a',{oldParentId:'from',parentId:'manual',oldIndex:2,index:2});
+   let queued=false;for(let i=0;i<100;i++){if((await navigator.locks.query()).pending.some(lock=>lock.name==='hq-bookmark-mutations')){queued=true;break;}await new Promise(resolve=>setTimeout(resolve,2));}
+   assert.equal(queued,true);assert.equal(f.data.hq_learned_domains,undefined);if(edit)Object.assign(f.node,edit);
+  }finally{release();await hold;await learning;}
+  assert.equal(!!f.data.hq_learned_domains,!edit);
+ }
+});
+test('a delayed event matching uncertain journal intent is not learned after marker loss',async()=>{
+ const f=automaticFixture(),listener=learningListener(f);f.ctx.chrome.bookmarks.move=async()=>{throw Error('Uncertain move');};await assert.rejects(f.move(),/Uncertain/);
+ f.ctx.selfMovedIds.clear();f.node.parentId='to';const journal=structuredClone(f.data.hq_bookmark_pending_v1);
+ f.data[f.queue.key]=[{id:'a',url:f.node.url,parentId:'from',version:1,attempts:1,nextAt:61000}];
+ await listener.handler('a',{oldParentId:'from',parentId:'to',oldIndex:2,index:2});
+ assert.equal(f.data.hq_learned_domains,undefined);assert.equal(f.data[f.queue.key].length,1);assert.deepEqual(f.data.hq_bookmark_pending_v1,journal);
+});
+test('bulk-origin events and taxonomy-like paths outside the bar do not become owner corrections',async()=>{
+ const bulk=automaticFixture(),listener=learningListener(bulk);bulk.node.parentId='manual';bulk.data.hq_bulk_sort_active={expiresAt:Date.now()+60000};
+ await listener.handler('a',{oldParentId:'from',parentId:'manual',oldIndex:2,index:2});bulk.data.hq_bulk_sort_active=null;assert.equal(bulk.data.hq_learned_domains,undefined);
+ const outside=automaticFixture(),other=learningListener(outside),get=outside.ctx.chrome.bookmarks.get;outside.node.parentId='manual';
+ outside.ctx.chrome.bookmarks.get=async id=>id==='school'?[{id:'school',title:'School & Academics'}]:get(id);
+ await other.handler('a',{oldParentId:'from',parentId:'manual',oldIndex:2,index:2});assert.equal(outside.data.hq_learned_domains,undefined);
 });
 test('only the expected automatic source, target and known indexes suppress a move event',async()=>{
  for(const mismatch of [null,{oldParentId:'other'},{parentId:'manual'},{oldIndex:99},{index:99}]){
   const f=automaticFixture(),listener=learningListener(f);await f.move();
   f.data[f.queue.key]=[{id:'a',url:f.node.url,parentId:'from',version:1,attempts:0,nextAt:1000}];
-  f.node.parentId='manual';await listener.handler('a',{oldParentId:'from',parentId:'to',oldIndex:2,index:2,...mismatch});
+  const info={oldParentId:'from',parentId:'to',oldIndex:2,index:2,...mismatch};f.node.parentId=info.parentId;await listener.handler('a',info);
   assert.equal(f.data[f.queue.key].length,mismatch?0:1);
   assert.equal(!!f.data.hq_learned_domains,mismatch!==null);
   assert.equal(f.ctx.selfMovedIds.has('a'),mismatch!==null);

@@ -226,3 +226,39 @@ test('older page Apply cannot remove another page durable preview even with unch
   await f.schedule.applyTaskPlan();
   assert.equal(removals,0);assert.equal(f.schedule._planDraft,reviewed);assert.match(f.data.hq_schedule_plan_draft_v1[0].text,/Chapter 99/);
 });
+
+function seedFocusedTasks(f,tasks=[{id:'math-a',text:'Maths practice',priority:'high',estMinutes:25}]){
+  f.tasks.push(...structuredClone(tasks));f.seedProfile();f.data.hq_tasks=structuredClone(f.tasks);
+}
+test('task-derived focused previews retain all eight selected resources and request the authority guard',async()=>{
+  const f=fixture([{s:'16:00',e:'20:00',t:'Flex study'}]);seedFocusedTasks(f,Array.from({length:8},(_,i)=>({id:'math-'+i,text:'Maths practice '+i,priority:'high'})));
+  const draft=await f.build({chapters:undefined});assert.equal(draft.length,8);assert.equal(f.schedule._planDraftSummary.taskDerived,true);assert.equal(f.schedule._planDraftSummary.taskIds.length,8);
+  await f.schedule.applyTaskPlan();const guard=f.commits[0].find(action=>action.type==='assertScheduleTasks');assert.deepEqual(guard.ids,Array.from({length:8},(_,i)=>'math-'+i));assert.equal(JSON.parse(guard.basis).tasks.length,8);
+});
+test('task-derived focused Apply rejects edited, completed, missing and duplicate memory or persisted tasks without losing preview',async()=>{
+  for(const change of [f=>f.tasks[0].done=true,f=>f.tasks[0].text='Changed',f=>f.tasks.splice(0,1),f=>f.tasks.push({...f.tasks[0]}),f=>f.data.hq_tasks[0].done=true,f=>f.data.hq_tasks[0].text='Changed',f=>f.data.hq_tasks.splice(0,1),f=>f.data.hq_tasks.push({...f.data.hq_tasks[0]}),f=>f.data.hq_tasks[0].estMinutes=60]){
+    const f=fixture();seedFocusedTasks(f);await f.build({chapters:undefined});const preview=f.schedule._planDraft;change(f);const before=structuredClone(f.data);
+    await assert.rejects(f.schedule.applyTaskPlan(),/Tasks changed/);assert.equal(f.commits.length,0);assert.equal(f.schedule._planDraft,preview);assert.deepEqual(f.data,before);
+  }
+});
+test('task-derived focused restore binds task identities, texts, remainder and exact draft while legacy linked drafts require rebuild',async()=>{
+  const f=fixture([{s:'16:00',e:'16:30',t:'Flex study'}]);seedFocusedTasks(f,[{id:'a',text:'Maths one'},{id:'b',text:'Maths two'}]);await f.build({chapters:undefined});const saved=structuredClone(f.data);
+  const reload=fixture();seedFocusedTasks(reload,[{text:'Maths two',id:'b'},{text:'Maths one',id:'a'}]);await reload.schedule.restorePlanDraft(saved);assert.equal(reload.schedule._planDraft.length,1);
+  for(const mutate of [copy=>copy.hq_schedule_plan_draft_v1[0].text='Wrong task',copy=>copy.hq_schedule_plan_draft_v1[0].taskId='b',copy=>copy.hq_schedule_plan_summary_v1.unscheduled[0].label='Wrong remainder',copy=>copy.hq_schedule_plan_summary_v1.taskIds=['b','a'],copy=>{delete copy.hq_schedule_plan_summary_v1.taskDerived;delete copy.hq_schedule_plan_summary_v1.taskIds;delete copy.hq_schedule_plan_summary_v1.taskBasis;delete copy.hq_schedule_plan_summary_v1.draftBasis;}]){
+    const copy=structuredClone(saved);mutate(copy);const before=structuredClone(copy);await reload.schedule.restorePlanDraft(copy);assert.equal(reload.schedule._planDraft.length,0);assert.deepEqual(copy,before);
+    f.schedule._planDraft=copy.hq_schedule_plan_draft_v1;f.schedule._planDraftSummary=copy.hq_schedule_plan_summary_v1;await assert.rejects(f.schedule.applyTaskPlan(),/rebuild/i);assert.equal(f.commits.length,0);
+  }
+  reload.tasks[0].done=true;await reload.schedule.restorePlanDraft(saved);assert.equal(reload.schedule._planDraft.length,0);
+});
+test('a selected but unscheduled focused task remains part of the reviewed task basis',async()=>{
+  const f=fixture([{s:'16:00',e:'16:30',t:'Flex study'}]);seedFocusedTasks(f,[{id:'a',text:'Maths one'},{id:'b',text:'Maths two'}]);await f.build({chapters:undefined});const draft=f.schedule._planDraft;assert.equal(draft.length,1);assert.equal(f.schedule._planDraftSummary.unscheduled.length,1);f.data.hq_tasks[1].text='Changed remainder';await assert.rejects(f.schedule.applyTaskPlan(),/Tasks changed/);assert.equal(f.commits.length,0);assert.equal(f.schedule._planDraft,draft);
+});
+test('chapter and generated-label focused previews remain independent of unrelated task edits',async()=>{
+  for(const options of [{chapters:{values:[5]}},{chapters:undefined,subject:'History'}]){
+    const f=fixture();seedFocusedTasks(f);await f.build(options);assert.equal(f.schedule._planDraftSummary.taskDerived,undefined);f.tasks[0].done=true;f.data.hq_tasks[0].text='Changed';await f.schedule.applyTaskPlan();assert.equal(f.commits.length,1);assert(!f.commits[0].some(action=>action.type==='assertScheduleTasks'));
+  }
+});
+test('failed or oversized task-derived focused publication preserves the old reviewed draft and saved pair',async()=>{
+  const f=fixture();seedFocusedTasks(f);await f.build({chapters:undefined});const preview=f.schedule._planDraft,before=structuredClone(f.data);f.hooks.write=()=>{throw Error('Quota');};await assert.rejects(f.build({chapters:undefined,minutes:60}),/Quota/);assert.equal(f.schedule._planDraft,preview);assert.deepEqual(f.data,before);
+  const big=fixture();seedFocusedTasks(big,[{id:'a',text:'Maths one',venture:'x'.repeat(10000)}]);await assert.rejects(big.build({chapters:undefined}),/planning limit/);assert.equal(big.writes.length,0);assert.equal(big.commits.length,0);
+});

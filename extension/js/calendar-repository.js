@@ -198,8 +198,7 @@ const CalendarRepository = {
         const saved=await chrome.storage.local.get(["hq_schedule_profiles","hq_active_schedule_profile"]),profile=saved.hq_schedule_profiles?.[action.profileId];
         if(!profile||Array.isArray(profile)||saved.hq_active_schedule_profile!==action.profileId||JSON.stringify(canonical(profile))!==action.basis)throw Error("Timetable changed after preview. Rebuild preview.");
       }else if(action?.type==="assertScheduleTasks"){
-        if(!Array.isArray(action.ids)||!action.ids.length||action.ids.length>5||new Set(action.ids).size!==action.ids.length||typeof action.basis!=="string"||action.basis.length>10000||Object.keys(action).length!==3)throw Error("Task guard is invalid.");
-        action.ids.forEach(id=>this.validateId(id));
+        if(!Array.isArray(action.ids)||!action.ids.length||action.ids.length>8||action.ids.some(id=>typeof id!=="string"||!id)||new Set(action.ids).size!==action.ids.length||typeof action.basis!=="string"||action.basis.length>10000||Object.keys(action).length!==3)throw Error("Task guard is invalid.");
         const saved=(await chrome.storage.local.get(["hq_tasks"])).hq_tasks;
         if(!Array.isArray(saved))throw Error("Tasks changed after preview. Rebuild preview.");
         const tasks=action.ids.map(id=>{

@@ -210,7 +210,7 @@ test('missing, duplicated, completed or invalid selected saved tasks refuse the 
 });
 
 test('malformed task guard arguments and extra properties fail closed without writes',async()=>{
-  for(const changes of [{ids:null},{ids:[]},{ids:['math','math']},{ids:Array.from({length:6},(_,i)=>String(i))},{ids:[null]},{ids:['']},{ids:['__proto__']},{basis:null},{basis:0},{basis:'x'.repeat(10001)},{extra:'not allowed'}]){
+  for(const changes of [{ids:null},{ids:[]},{ids:['math','math']},{ids:Array.from({length:9},(_,i)=>String(i))},{ids:[null]},{ids:[42]},{ids:['']},{basis:null},{basis:0},{basis:'x'.repeat(10001)},{extra:'not allowed'}]){
     const f=fixture();seedTasks(f);const before=structuredClone(f.data);
     await assert.rejects(f.repo.transaction([guard(0),{...taskGuard(),...changes},add('Not applied')]));
     assert.deepEqual(f.data,before);assert.equal(f.writes.length,0);
@@ -227,5 +227,44 @@ test('durable schedule Undo rejects misplaced task preconditions rather than acc
   for(const actions of [[guard(0),taskGuard(),add('Not applied'),{type:'recordScheduleUndo'}],[guard(0),profileGuard(),add('Not applied'),taskGuard(),{type:'recordScheduleUndo'}],[guard(0),profileGuard(),taskGuard(),taskGuard(),add('Not applied'),{type:'recordScheduleUndo'}]]){
     const f=fixture();seedTasks(f);const before=structuredClone(f.data);
     await assert.rejects(f.repo.transaction(actions),/guarded schedule-add/);assert.deepEqual(f.data,before);assert.equal(f.writes.length,0);
+  }
+});
+
+function restoredTasksAndBasis(tasks){
+  const context=vm.createContext({tasks,ids:tasks.map(task=>task.id),Date,Object,JSON,Array});
+  vm.runInContext(readFileSync(new URL('../js/backup-policy.js',import.meta.url),'utf8'),context);
+  vm.runInContext(readFileSync(new URL('../js/focused-planning.js',import.meta.url),'utf8'),context);
+  const restored=vm.runInContext('BackupPolicy.restore({hq_tasks:tasks}).hq_tasks',context);
+  context.tasks=restored;
+  return {tasks:JSON.parse(JSON.stringify(restored)),basis:vm.runInContext('HQFocusedPlanning.taskBasis(tasks,ids)',context)};
+}
+
+test('restored reserved task IDs are safe array comparators and keep Calendar map identifiers protected',async()=>{
+  for(const id of ['constructor','prototype','__proto__','x'.repeat(201)]){
+    const f=fixture();seedProfile(f);
+    const reviewed=restoredTasksAndBasis([{...reviewedTask,id}]);f.data.hq_tasks=reviewed.tasks;
+    const action={type:'assertScheduleTasks',ids:[id],basis:reviewed.basis};
+    const result=await f.repo.transaction([guard(0),profileGuard(),action,add('Reviewed reserved-id task'),{type:'recordScheduleUndo'}]);
+    assert.equal(result.inverse.length,1);assert.equal(f.data.hq_schedule_plan_undo_v1.inverse.length,1);
+    await f.repo.addLegacy('2026-11-30','Later unrelated event');await f.repo.undo(result.inverse);
+    assert.deepEqual(f.data.hq_calendar_events,{'2026-11-30':['Later unrelated event']});assert.equal(f.data.hq_tasks[0].id,id);
+    const before=structuredClone(f.data),writeCount=f.writes.length;
+    await assert.rejects(f.repo.transaction([add('Not a task comparator',id)]),/Calendar identifier/);
+    assert.deepEqual(f.data,before);assert.equal(f.writes.length,writeCount);
+  }
+});
+
+test('eight selected focused tasks may be guarded while nine remain outside the bounded contract',async()=>{
+  for(const count of [8,9]){
+    const f=fixture();seedProfile(f);
+    const reviewed=restoredTasksAndBasis(Array.from({length:count},(_,index)=>({...reviewedTask,id:'task-'+index,text:'Maths task '+index})));
+    f.data.hq_tasks=reviewed.tasks;const before=structuredClone(f.data);
+    const action={type:'assertScheduleTasks',ids:reviewed.tasks.map(task=>task.id),basis:reviewed.basis};
+    if(count===9){await assert.rejects(f.repo.transaction([guard(0),profileGuard(),action,add('Not applied'),{type:'recordScheduleUndo'}]),/Task guard/);assert.deepEqual(f.data,before);assert.equal(f.writes.length,0);continue;}
+    const checked=await f.repo.transaction([guard(0),profileGuard(),action]);assert.equal(checked.inverse.length,0);assert.equal(f.writes.length,0);
+    const result=await f.repo.transaction([guard(0),profileGuard(),action,...reviewed.tasks.map((task,index)=>add('Session '+index)),{type:'recordScheduleUndo'}]);
+    assert.equal(result.inverse.length,8);assert.equal(f.data.hq_schedule_plan_undo_v1.inverse.length,8);
+    await f.repo.addLegacy('2026-11-30','Later unrelated event');await f.repo.undo(result.inverse);
+    assert.deepEqual(f.data.hq_calendar_events,{'2026-11-30':['Later unrelated event']});assert.deepEqual(f.data.hq_tasks,reviewed.tasks);
   }
 });

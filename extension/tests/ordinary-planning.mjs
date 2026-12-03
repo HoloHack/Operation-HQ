@@ -77,3 +77,24 @@ test('ordinary Apply retains a newer pending ordinary preview after its atomic C
  assert.deepEqual(JSON.parse(JSON.stringify(f.data.hq_schedule_plan_draft_v1)),JSON.parse(JSON.stringify(expected)));
  assert.equal(f.data.hq_calendar_events['2026-12-02'].length,1);assert.equal(f.data.hq_schedule_plan_undo_v1.inverse.length,1);
 });
+
+const buildFocusedTasks=f=>f.schedule.buildFocusedPlan({subject:'Maths',deadline:'2026-12-02',minutes:25});
+test('task-derived focused Apply uses actual authority for eight selected tasks and exact Undo preserves a later event',async()=>{
+ const f=fixture([{s:'16:00',e:'20:00',t:'Flex study'}]);f.tasks.push(...Array.from({length:7},(_,i)=>({id:'math-'+i,text:'Maths '+i,priority:'normal'})));f.seed();const draft=await buildFocusedTasks(f);assert.equal(draft.length,8);
+ // The unselected English record can change without invalidating the Maths plan.
+ f.data.hq_tasks.find(task=>task.id==='b').text='Unrelated English edit';await f.schedule.applyTaskPlan();assert.equal(f.data.hq_calendar_events['2026-12-02'].length,8);assert.equal(f.data.hq_schedule_plan_undo_v1.inverse.length,8);
+ await f.repo.addLegacy('2026-12-02','Later unrelated');await f.schedule.undoTaskPlan();assert.deepEqual(f.data.hq_calendar_events,{'2026-12-02':['Later unrelated']});
+});
+test('task-derived focused Apply rejects a persisted task completed while waiting for actual authority lock',async()=>{
+ const f=fixture();await buildFocusedTasks(f);const draft=f.schedule._planDraft;f.data.hq_schedule_plan_undo_v1={inverse:[{old:true}],createdAt:1};
+ let entered,release;const ready=new Promise(resolve=>entered=resolve),held=new Promise(resolve=>release=resolve);
+ const holder=navigator.locks.request('hq-planning-write',async()=>{entered();await held;});await ready;
+ const writer=navigator.locks.request('hq-planning-write',async()=>{const tasks=structuredClone(f.data.hq_tasks);tasks[0].done=true;await f.ctx.chrome.storage.local.set({hq_tasks:tasks});});
+ const rejected=assert.rejects(f.schedule.applyTaskPlan(),/Tasks changed/);
+ try{let waiting=false;for(let attempt=0;attempt<1000;attempt++){if((await navigator.locks.query()).pending.filter(lock=>lock.name==='hq-planning-write').length>=2){waiting=true;break;}await new Promise(resolve=>setTimeout(resolve,1));}assert.equal(waiting,true);}finally{release();}
+ await Promise.all([holder,writer,rejected]);assert.equal(f.data.hq_calendar_events,undefined);assert.equal(f.data.hq_calendar_revision_v1,undefined);assert.deepEqual(f.data.hq_schedule_plan_undo_v1,{inverse:[{old:true}],createdAt:1});assert.equal(f.schedule._planDraft,draft);
+});
+test('task-derived focused authority and publication failures keep reviewed data without partial writes',async()=>{
+ const f=fixture();await buildFocusedTasks(f);const draft=f.schedule._planDraft,before=structuredClone(f.data);f.hooks.write=values=>{if(Object.hasOwn(values,'hq_calendar_events'))throw Error('Atomic quota');};await assert.rejects(f.schedule.applyTaskPlan(),/Atomic quota/);assert.deepEqual(f.data,before);assert.equal(f.schedule._planDraft,draft);
+ f.hooks.write=()=>{};f.tasks.push({id:'more',text:'Maths additional'});f.seed();await buildFocusedTasks(f);const saved=structuredClone(f.data),reviewed=f.schedule._planDraft;f.hooks.write=()=>{throw Error('Draft quota');};await assert.rejects(buildFocusedTasks(f),/Draft quota/);assert.deepEqual(f.data,saved);assert.equal(f.schedule._planDraft,reviewed);
+});
