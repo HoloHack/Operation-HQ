@@ -112,7 +112,7 @@ const CalendarRepository = {
       if (!Number.isSafeInteger(action.revision) || action.revision < 0 || action.revision !== state.revision) throw new Error("Calendar changed after preview. Generate another preview before applying.");
       return [];
     }
-    if (["recordScheduleUndo","assertScheduleProfile"].includes(action.type)) return [];
+    if (["recordScheduleUndo","assertScheduleProfile","assertScheduleTasks"].includes(action.type)) return [];
 
     if (action.type === "upsertEvent") {
       const event = structuredClone(action.event || {});
@@ -181,26 +181,39 @@ const CalendarRepository = {
     const run = async () => {
       if (!Array.isArray(actions) || actions.length > 250) throw new Error("Calendar transaction requires at most 250 actions. Nothing was changed or truncated.");
       const recordScheduleUndo=actions.some(action=>action?.type==="recordScheduleUndo");
-      const additions=actions.slice(actions[1]?.type==="assertScheduleProfile"?2:1,-1);
+      let offset=actions[1]?.type==="assertScheduleProfile"?2:1;
+      if(offset===2&&actions[offset]?.type==="assertScheduleTasks")offset++;
+      const additions=actions.slice(offset,-1);
       if(recordScheduleUndo&&(!additions.length||actions[0]?.type!=="assertRevision"||actions.at(-1)?.type!=="recordScheduleUndo"||Object.keys(actions.at(-1)).length!==1||!additions.every(action=>action?.type==="addLegacy")))throw new Error("Schedule Undo requires a guarded schedule-add batch.");
       const state = await this.readState();
+      const canonical=value=>{
+          if(value===null||typeof value==="string"||typeof value==="boolean"||typeof value==="number"&&Number.isFinite(value))return value;
+          if(Array.isArray(value))return Array.from(value,canonical);
+          if(value&&Object.prototype.toString.call(value)==="[object Object]")return Object.fromEntries(Object.keys(value).sort().map(key=>[key,canonical(value[key])]));
+          throw Error("Saved planning data is invalid.");
+      };
       for(const action of actions)if(action?.type==="assertScheduleProfile"){
         this.validateId(action.profileId);
         if(typeof action.basis!=="string"||action.basis.length>200000||Object.keys(action).length!==3)throw Error("Timetable guard is invalid.");
         const saved=await chrome.storage.local.get(["hq_schedule_profiles","hq_active_schedule_profile"]),profile=saved.hq_schedule_profiles?.[action.profileId];
-        const canonical=value=>{
-          if(value===null||typeof value==="string"||typeof value==="boolean"||typeof value==="number"&&Number.isFinite(value))return value;
-          if(Array.isArray(value))return Array.from(value,canonical);
-          if(value&&Object.prototype.toString.call(value)==="[object Object]")return Object.fromEntries(Object.keys(value).sort().map(key=>[key,canonical(value[key])]));
-          throw Error("Saved timetable is invalid.");
-        };
         if(!profile||Array.isArray(profile)||saved.hq_active_schedule_profile!==action.profileId||JSON.stringify(canonical(profile))!==action.basis)throw Error("Timetable changed after preview. Rebuild preview.");
+      }else if(action?.type==="assertScheduleTasks"){
+        if(!Array.isArray(action.ids)||!action.ids.length||action.ids.length>5||new Set(action.ids).size!==action.ids.length||typeof action.basis!=="string"||action.basis.length>10000||Object.keys(action).length!==3)throw Error("Task guard is invalid.");
+        action.ids.forEach(id=>this.validateId(id));
+        const saved=(await chrome.storage.local.get(["hq_tasks"])).hq_tasks;
+        if(!Array.isArray(saved))throw Error("Tasks changed after preview. Rebuild preview.");
+        const tasks=action.ids.map(id=>{
+          const matches=saved.filter(task=>task?.id===id),task=matches[0];
+          if(matches.length!==1||typeof task.text!=="string"||!task.text.trim()||task.text.length>450||task.done)throw Error("Tasks changed after preview. Rebuild preview.");
+          return {id,text:task.text,done:!!task.done,priority:task.priority??null,estMinutes:task.estMinutes??null,venture:task.venture??null,dueAt:task.dueAt??null,created:task.created??null};
+        });
+        if(JSON.stringify(canonical({tasks}))!==action.basis)throw Error("Tasks changed after preview. Rebuild preview.");
       }
       const inverse = [];
       for (const action of actions) {
         inverse.unshift(...this.applyAction(state, action));
       }
-      if (actions.length && actions.every(action => ["assertRevision","assertScheduleProfile"].includes(action?.type))) return { state, inverse };
+      if (actions.length && actions.every(action => ["assertRevision","assertScheduleProfile","assertScheduleTasks"].includes(action?.type))) return { state, inverse };
       if (state.revision === Number.MAX_SAFE_INTEGER) throw new Error("Calendar revision limit reached. Existing data was kept.");
       state.revision += 1;
       await chrome.storage.local.set({

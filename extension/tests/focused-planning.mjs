@@ -9,7 +9,7 @@ const key=(date=new Date())=>`${date.getFullYear()}-${String(date.getMonth()+1).
 function fixture(blocks=[{s:'16:00',e:'18:00',t:'PM flex / study'}],clock='2026-11-30T08:00:00'){
   class Clock extends Date{constructor(...args){super(...(args.length?args:[clock]));}static now(){return new Date(clock).getTime();}}
   const data={},writes=[],toasts=[],elements=new Map(),loads=[],calendar={revision:0,events:{},details:{},ids:{}},commits=[],hooks={write:()=>{},remove:()=>{},load:()=>{},read:()=>{},commit:()=>{}};let loaded=false;
-  const node=id=>{if(!elements.has(id))elements.set(id,{innerHTML:'',textContent:'',disabled:false,classList:{remove(){},add(){}}});return elements.get(id);};
+  const node=id=>{if(!elements.has(id))elements.set(id,{innerHTML:'',textContent:'',disabled:false,addEventListener(){},classList:{remove(){},add(){}}});return elements.get(id);};
   const ctx=vm.createContext({Date:Clock,structuredClone,crypto:webcrypto,console,navigator:{locks:navigator.locks},Tasks:{data:[]},Wallpaper:{toast:text=>toasts.push(text)},document:{getElementById:node},hqLocalDateKey:(date=new Clock())=>key(date),escapeHtml:value=>String(value??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;'),chrome:{storage:{local:{async set(values){await hooks.write(values);writes.push(structuredClone(values));Object.assign(data,structuredClone(values));},async remove(keys){await hooks.remove(keys);for(const k of Array.isArray(keys)?keys:[keys])delete data[k];}}}}});
   ctx.CalendarRepository={async readState(){await hooks.read();return structuredClone(calendar);},async transaction(actions){await hooks.commit();if(actions[0].revision!==calendar.revision)throw Error('Calendar changed. Generate another preview.');commits.push(structuredClone(actions));return {state:structuredClone(calendar),inverse:[]};},syncCalendar(){}};ctx.Calendar={async render(){}};ctx.Today={async render(){}};
   ctx.chrome.storage.local.get=async keys=>Object.fromEntries((Array.isArray(keys)?keys:[keys]).filter(key=>Object.hasOwn(data,key)).map(key=>[key,structuredClone(data[key])]));
@@ -21,6 +21,22 @@ function fixture(blocks=[{s:'16:00',e:'18:00',t:'PM flex / study'}],clock='2026-
 }
 test('packs all four exact requested chapters into one two-hour flex block without calendar writes',async()=>{
   const f=fixture(),draft=await f.build();assert.equal(draft.length,4);assert.deepEqual(Array.from(draft,x=>x.text),[5,7,8,10].map(n=>`Maths · Chapter ${n}`));assert.deepEqual(Array.from(draft,x=>[x.s,x.e]),[['16:00','16:25'],['16:25','16:50'],['16:50','17:15'],['17:15','17:40']]);assert.equal(f.schedule._planDraftSummary.unscheduled.length,0);assert.match(f.schedule.focusPlanMessage(),/4\/4/);assert.match(f.node('schedule-smart-plan-preview').innerHTML,/Calendar commitments checked/);assert.equal(f.writes.length,1);assert.deepEqual(Object.keys(f.writes[0]).sort(),['hq_schedule_plan_draft_v1','hq_schedule_plan_summary_v1']);assert.equal(f.commits.length,0);
+});
+test('subject matching uses nonempty literal terms and never selects unrelated tasks for trailing punctuation',async()=>{
+  for(const [subject,expected]of [['Maths ',['Maths practice']],['C++',['C++ pointers']],['C#',['C# classes']],['---',[]],['  ',[]]]){
+    const f=fixture();f.tasks.push({id:'math',text:'Maths practice'},{id:'cpp',text:'C++ pointers'},{id:'csharp',text:'C# classes'},{id:'chem',text:'Chemistry review'},{id:'cash',text:'Cash accounting'},{id:'english',text:'English writing'},{id:'done',text:'C++ old',done:true});
+    const draft=await f.build({subject,chapters:null});
+    const selected=Array.from(draft,item=>item.taskId?item.text:null).filter(Boolean);assert.deepEqual(selected,expected);
+    if(!expected.length)assert(draft.every(item=>item.taskId===null));
+  }
+});
+test('actual Schedule init continues its clock registration after optional preview module failure and supports retry',async()=>{
+  const original=fixture();await original.build();const f=fixture();Object.assign(f.data,structuredClone(original.data),{hq_schedule_profiles:{test:{},'master-v8':{masterVersion:8}},hq_active_schedule_profile:'test',hq_master_v8_activation_done:true});
+  const saved=structuredClone(f.data),registered=[];let highlighted=0;
+  f.ctx.PageScheduler={register(...args){registered.push(args);}};f.schedule.renderProfileSelect=()=>{};f.schedule.render=()=>{};f.schedule.renderTodayHighlightOnly=()=>highlighted++;
+  f.hooks.load=()=>{throw Error('Could not load packaged module');};
+  await assert.doesNotReject(f.schedule.init());assert.equal(f.schedule._planDraft.length,0);assert.equal(registered.length,1);assert.equal(registered[0][0],'schedule-highlight');registered[0][2]();assert.equal(highlighted,1);assert.match(f.toasts.at(-1),/Could not load packaged module/);assert.deepEqual(f.data,saved);assert.equal(f.writes.length,0);
+  f.hooks.load=()=>{};await f.schedule.restorePlanDraft(f.data);assert.equal(f.schedule._planDraft.length,4);assert.deepEqual(f.data,saved);assert.equal(f.writes.length,0);
 });
 test('never counts a shortened session as complete and lists every missing minute even with zero fit',async()=>{
   const f=fixture([{s:'16:00',e:'16:10',t:'Flex study'}]),draft=await f.build({minutes:60});assert.equal(draft.length,0);assert.equal(f.schedule._planDraftSummary.unscheduled.length,4);assert(f.schedule._planDraftSummary.unscheduled.every(x=>x.minutes===60));assert.match(f.schedule.focusPlanMessage(),/240 minutes/);assert.equal(f.node('schedule-apply-plan-btn').disabled,true);assert.match(f.node('schedule-smart-plan-preview').innerHTML,/Unscheduled: Maths/);

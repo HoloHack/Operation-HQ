@@ -45,6 +45,15 @@ test('ordinary Apply writes events and durable receipt together; exact Undo pres
 test('quota failure at atomic Apply preserves events and previous Undo receipt',async()=>{
  const f=fixture();await f.build();f.data.hq_schedule_plan_undo_v1={inverse:[{old:true}],createdAt:1};const before=structuredClone(f.data),draft=f.schedule._planDraft;f.hooks.write=values=>{if(Object.hasOwn(values,'hq_calendar_events'))throw Error('Quota');};await assert.rejects(f.schedule.applyTaskPlan(),/Quota/);assert.deepEqual(f.data,before);assert.equal(f.schedule._planDraft,draft);
 });
+test('ordinary Apply authority rejects a task completed after preliminary checks while waiting for the shared planning lock',async()=>{
+ const f=fixture();await f.build();const draft=f.schedule._planDraft;f.data.hq_schedule_plan_undo_v1={inverse:[{old:true}],createdAt:1};
+ let entered,release;const held=new Promise(resolve=>{release=resolve;}),started=new Promise(resolve=>{entered=resolve;});
+ const holder=navigator.locks.request('hq-planning-write',async()=>{entered();await held;});await started;
+ const writer=navigator.locks.request('hq-planning-write',async()=>{const tasks=structuredClone(f.data.hq_tasks);tasks[0].done=true;await f.ctx.chrome.storage.local.set({hq_tasks:tasks});});
+ const rejected=assert.rejects(f.schedule.applyTaskPlan(),/Tasks changed/);
+ try{let waiting=false;for(let attempt=0;attempt<1000;attempt++){if((await navigator.locks.query()).pending.filter(lock=>lock.name==='hq-planning-write').length>=2){waiting=true;break;}await new Promise(resolve=>setTimeout(resolve,1));}assert.equal(waiting,true);}finally{release();}
+ await Promise.all([holder,writer,rejected]);assert.equal(f.data.hq_tasks[0].done,true);assert.equal(f.data.hq_calendar_events,undefined);assert.equal(f.data.hq_calendar_revision_v1,undefined);assert.deepEqual(f.data.hq_schedule_plan_undo_v1,{inverse:[{old:true}],createdAt:1});assert.equal(f.schedule._planDraft,draft);
+});
 test('calendar race after preliminary read is rejected by authority with unrelated event retained',async()=>{
  const f=fixture();await f.build();const transact=f.repo.transaction.bind(f.repo);let first=true;f.repo.transaction=async actions=>{if(first){first=false;await transact([{type:'addLegacy',dateKey:'2026-12-02',text:'Intervening'}]);}return transact(actions);};await assert.rejects(f.schedule.applyTaskPlan(),/changed/);assert.deepEqual(f.data.hq_calendar_events,{'2026-12-02':['Intervening']});assert.equal(f.schedule._planDraft.length,1);
 });

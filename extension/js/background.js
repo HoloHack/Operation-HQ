@@ -55,7 +55,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 const INBOX_NAME = "Inbox";
 const BOOKMARK_MANAGED_KEY = "hq_bookmark_managed_folders_v2";
 const BOOKMARK_DECISIONS_KEY = "hq_bookmark_decisions_v1";
-const selfMovedIds = new Set(); // bookmark IDs we just moved ourselves — ignore the resulting onMoved event
+const selfMovedIds = new Map(); // Expected automatic move events, not blanket suppression by ID.
 function updateBookmarkDecisions(mutator) {
   return Classifier.updateDecisionStore(mutator);
 }
@@ -322,12 +322,14 @@ async function moveSelf(id, parentId, classifiedBookmark) {
       fromPath, toParentId: parentId, phase: "prepared" }],
   };
   await chrome.storage.local.set({ hq_bookmark_pending_v1: transaction });
-  selfMovedIds.add(id);
+  const moveMarker={fromParentId:String(current.parentId),fromIndex:current.index,toParentId:String(parentId)};
   try {
     const [latest] = await chrome.bookmarks.get(id);
     if (!matches(latest) || latest.index !== current.index) throw Error("Bookmark changed while automatic recovery was recorded.");
+    selfMovedIds.set(id,moveMarker);
     const moved = await chrome.bookmarks.move(id, { parentId });
     if (!moved || String(moved.id) !== String(id) || moved.url !== current.url || moved.title !== current.title || String(moved.parentId) !== String(parentId)) throw Error("Automatic move acknowledgement could not be verified. Review recovery.");
+    if(Number.isInteger(moved.index))moveMarker.toIndex=moved.index;
     transaction.moves[0].phase = "applied";
     // Failure leaves the durable prepared record uncertain, never promoted by
     // merely observing that the bookmark happens to be in the target folder.
@@ -335,7 +337,7 @@ async function moveSelf(id, parentId, classifiedBookmark) {
     const stack = Array.isArray(saved.hq_bookmark_undo_v2) ? saved.hq_bookmark_undo_v2 :
       (saved.hq_bookmark_undo?.length ? [{ id: "legacy-sort", kind: "legacy-sort", moves: saved.hq_bookmark_undo }] : []);
     await chrome.storage.local.set({ hq_bookmark_undo_v2: [...stack, transaction].slice(-8), hq_bookmark_pending_v1: null, hq_bookmark_undo: [] });
-  } finally { setTimeout(() => selfMovedIds.delete(id), 3000); }
+  } finally { setTimeout(() => {if(selfMovedIds.get(id)===moveMarker)selfMovedIds.delete(id);}, 3000); }
 }
 
 // Queue creation events before competing for the shared mutation lock.
@@ -380,7 +382,10 @@ void BookmarkAutomation.wake().catch(error=>recordBackgroundError('Bookmark auto
 
 // --- Learn from manual re-files ---
 chrome.bookmarks.onMoved.addListener(safely("Bookmark learning", async (id, moveInfo) => {
-  if (selfMovedIds.has(id)) { selfMovedIds.delete(id); return; } // our own real-time move
+  const own=selfMovedIds.get(id);
+  // Chrome supplies no actor ID. An identical source/destination event is
+  // indistinguishable, but unrelated owner moves must never be swallowed.
+  if(own&&String(moveInfo?.oldParentId)===own.fromParentId&&String(moveInfo?.parentId)===own.toParentId&&(!Number.isInteger(own.fromIndex)||moveInfo?.oldIndex===own.fromIndex)&&(!Number.isInteger(own.toIndex)||moveInfo?.index===own.toIndex)){selfMovedIds.delete(id);return;}
   await BookmarkAutomation.cancel(id); // a later manual move wins
   return withBookmarkLock(async () => {
   const { hq_bulk_sort_active } = await chrome.storage.local.get("hq_bulk_sort_active");

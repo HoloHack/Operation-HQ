@@ -548,7 +548,7 @@ const Calendar = {
   validateEvent(event) {
     if (!event.title) return "Give the event a clear title.";
     if (!this.validDateKey(event.date)) return "Choose a valid date.";
-    if (!event.allDay && (!event.start || !event.end || this.minutes(event.end) <= this.minutes(event.start))) return "End time must be after start time.";
+    if (!event.allDay && (![event.start,event.end].every(time=>/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) || this.minutes(event.end) <= this.minutes(event.start))) return "End time must be after start time, using valid whole-minute times.";
     if (event.repeat !== "none" && (!this.validDateKey(event.repeatUntil) || event.repeatUntil < event.date)) return "Choose when the repeating series ends.";
     const maximum = this.dateKey(this.addDays(this.fromKey(event.date), 366));
     if (event.repeat !== "none" && event.repeatUntil > maximum) return "Keep a repeating series within one year so the dashboard stays fast.";
@@ -689,6 +689,8 @@ const Calendar = {
       ...parsed,
       id: crypto.randomUUID(), priority: "normal", location: "", repeat: "none", repeatUntil: "", reminder: 0, notes: "", createdAt: Date.now(), updatedAt: Date.now(),
     };
+    const error=this.validateEvent(event);
+    if(error){this.el("cal-quick-status").textContent=error;return;}
     this.materialize(event);
     const result = await CalendarRepository.transaction([{ type: "upsertEvent", event }]);
     CalendarRepository.syncCalendar(result);

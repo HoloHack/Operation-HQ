@@ -34,6 +34,22 @@ test('valid partial Calendar restoration preserves unrelated collections and can
   f.data.hq_calendar_details_v2=null;await f.restore({hq_calendar_details_v2:{}});assert.deepEqual(f.data.hq_calendar_events,events);assert.deepEqual(f.data.hq_calendar_entry_ids_v1,ids);await assert.doesNotReject(f.repo.readState());
   const g=fixture();g.data.hq_calendar_details_v2=null;await g.restore({hq_notes:'Unrelated note'});assert.equal(g.data.hq_notes,'Unrelated note');assert.equal(g.data.hq_calendar_details_v2,null);
 });
+test('actual restore writer rejects malformed Calendar event rows without replacing unrelated data',async()=>{
+ for(const event of [{},42,null,[],{occurrences:'x'},{occurrences:null},{occurrences:{} }])for(const full of [false,true]){
+  const f=fixture();await f.repo.addLegacy('2030-01-01','Keep existing');const before=structuredClone(f.data),count=f.writes.length;
+  const approved={hq_calendar_details_v2:{event}};if(full){approved.hq_calendar_events={'2030-01-01':['Replace']};approved.hq_calendar_entry_ids_v1={};}
+  await assert.rejects(f.restore(approved),/Calendar backup/);assert.deepEqual(f.data,before);assert.equal(f.writes.length,count);
+ }
+ const f=fixture();await f.repo.addLegacy('2030-01-01','Keep existing');const before=structuredClone(f.data);await f.restore({hq_calendar_details_v2:{club:{id:'club',allDay:true,occurrences:[{dateKey:'2030-01-01',text:'Club'}]}}});assert.deepEqual(f.data.hq_calendar_events,before.hq_calendar_events);assert.deepEqual(f.data.hq_calendar_entry_ids_v1,before.hq_calendar_entry_ids_v1);assert.equal(f.data.hq_calendar_revision_v1,before.hq_calendar_revision_v1+1);assert.equal(f.data.hq_calendar_details_v2.club.id,'club');
+});
+test('actual restore writer refuses planner-invalid timed occurrences and preserves complete saved bytes',async()=>{
+ for(const times of [{start:'10:00',end:'10:00'},{start:'11:00',end:'10:00'},{start:'10:00'},{end:'11:00'},{start:'10:00',end:'10:0.5'}])for(const full of [false,true]){
+  const f=fixture();await f.repo.addLegacy('2030-01-01','Keep existing');const before=structuredClone(f.data),count=f.writes.length;
+  const approved={hq_calendar_details_v2:{bad:{...times,allDay:false,occurrences:[{dateKey:'2030-01-01',text:'Bad'}]}}};if(full){approved.hq_calendar_events={'2030-01-01':['Replace']};approved.hq_calendar_entry_ids_v1={};}
+  await assert.rejects(f.restore(approved),/Calendar backup/);assert.deepEqual(f.data,before);assert.equal(f.writes.length,count);
+ }
+ for(const event of [{start:'10:00',end:'11:00',occurrences:[{dateKey:'2030-01-01',text:'Valid'}]},{allDay:true,occurrences:[{dateKey:'2030-01-01',text:'All day'}]},{occurrences:[]}]){const f=fixture();await f.restore({hq_calendar_details_v2:{event}});assert.equal(JSON.stringify(f.data.hq_calendar_details_v2.event),JSON.stringify(event));assert.equal(f.data.hq_calendar_revision_v1,1);}
+});
 test('restoring only unrelated notes does not invalidate a calendar preview',async()=>{
   const f=fixture();f.data.hq_calendar_revision_v1=4;await f.restore({hq_notes:'Synthetic notes'});assert.equal(f.data.hq_calendar_revision_v1,4);assert.equal(f.data.hq_notes,'Synthetic notes');
 });

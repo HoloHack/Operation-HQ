@@ -1,5 +1,28 @@
 // Loaded for plan generation or a saved focused preview; not empty boot.
 const HQFocusedPlanning = {
+  render(date = this._planDraft[0]?.dateKey ? new Date(`${this._planDraft[0].dateKey}T12:00:00`) : new Date()) {
+    const panel = document.getElementById("schedule-smart-plan");
+    const list = document.getElementById("schedule-smart-plan-preview");
+    const summaryText=this.focusedPlanSummaryText();
+    const remaining=this._planDraftSummary?.unscheduled||[];
+    const warning=summaryText?`<li class="empty-state">${escapeHtml(summaryText)}</li>`:'';
+    const unscheduled=remaining.map(item=>`<li><div><strong>Unscheduled: ${escapeHtml(item.label)}</strong><small>${escapeHtml(String(item.minutes))} minutes still required${this._planDraftSummary?.kind==='tasks'?'; partial work is not completion.':'; no complete session fits this preview.'}</small></div></li>`).join('');
+    panel.classList.remove("hidden");
+    if (!this._planDraft.length) {
+      list.innerHTML = warning+unscheduled+`<li class="empty-state">${this._planDraftSummary?.kind==='tasks'?'No usable task block fits.':'No whole session fits.'} Free a timetable block or review your requested duration.</li>`;
+      document.getElementById("schedule-apply-plan-btn").disabled = true;
+      document.getElementById("schedule-plan-capacity").textContent = summaryText||"0 blocks proposed";
+      return;
+    }
+    document.getElementById("schedule-apply-plan-btn").disabled = false;
+    const total = this._planDraft.reduce((sum, item) => sum + this.toMinutes(item.e) - this.toMinutes(item.s), 0);
+    const dates = [...new Set(this._planDraft.map(item => item.dateKey))];
+    const span = dates.length === 1
+      ? this.fromPlanDate(dates[0])
+      : `${this.fromPlanDate(dates[0])} → ${this.fromPlanDate(dates.at(-1))}`;
+    document.getElementById("schedule-plan-capacity").textContent = `${span} · ${total} min · ${this._planDraft.length} blocks${summaryText?' · '+summaryText:''}`;
+    list.innerHTML = warning+this._planDraft.map(item => `<li><span><b>${escapeHtml(this.fromPlanDate(item.dateKey))}</b>${escapeHtml(item.s)}–${escapeHtml(item.e)}</span><div><strong>${escapeHtml(item.text)}</strong><small>${escapeHtml(item.slot)} · ${escapeHtml(item.reason)}</small></div></li>`).join("")+unscheduled;
+  },
   previewWrite(run) { return navigator.locks.request('hq-schedule-preview',run); },
   async publish(draft,summary,date) {
     return HQFocusedPlanning.previewWrite(async()=>{
@@ -184,8 +207,10 @@ const HQFocusedPlanning = {
     const calendar=await CalendarRepository.readState(),busy=HQFocusedPlanning.calendarBusy(calendar);
     if(this.activeId!==profileId||HQFocusedPlanning.profileBasis(this.active)!==profileBasis)throw new Error('Timetable changed. Generate another preview.');
     const chapterUnits = chapterValues.map(chapter => `${subject || "Study"} · Chapter ${chapter}`);
+    const terms=String(subject||'study').match(/[a-z0-9]+(?:[+#]+)?/gi)||[];
+    const matches=terms.map(term=>new RegExp(`(^|[^a-z0-9+#])${term.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')}(?=$|[^a-z0-9+#])`,'i'));
     const matchingTasks = (typeof Tasks !== "undefined" ? Tasks.data : [])
-      .filter(task => !task.done && new RegExp(String(subject || "study").replace(/[^a-z0-9]+/gi, "|"), "i").test(`${task.text || ""} ${task.venture || ""}`))
+      .filter(task => !task.done && matches.some(pattern=>pattern.test(`${task.text || ""} ${task.venture || ""}`)))
       .slice(0, 8)
       .map(task => ({ label:task.text, taskId:task.id, priority:task.priority || "normal" }));
     const units = chapterUnits.length
@@ -241,7 +266,7 @@ const HQFocusedPlanning = {
     if(summary.kind==='tasks'&&HQFocusedPlanning.taskBasis(Tasks.data,summary.taskIds)!==summary.taskBasis)throw new Error('Tasks changed. Rebuild preview.');
     if(summary.kind==='tasks'&&!HQFocusedPlanning.validTasks.call(this,summary,draft))throw new Error('Task preview changed. Rebuild preview.');
     const entries=draft.map(item=>({type:'addLegacy',dateKey:item.dateKey,text:`HQ plan ${item.s}–${item.e}: ${item.text}`,dedupe:true}));
-    return CalendarRepository.transaction([{type:'assertRevision',revision:summary.calendarRevision},{type:'assertScheduleProfile',profileId:summary.profileId,basis:summary.profileBasis},...entries,{type:'recordScheduleUndo'}]);
+    return CalendarRepository.transaction([{type:'assertRevision',revision:summary.calendarRevision},{type:'assertScheduleProfile',profileId:summary.profileId,basis:summary.profileBasis},...(summary.kind==='tasks'?[{type:'assertScheduleTasks',ids:summary.taskIds,basis:summary.taskBasis}]:[]),...entries,{type:'recordScheduleUndo'}]);
   },
 
   validTasks(summary,draft) {

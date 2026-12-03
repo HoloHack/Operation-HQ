@@ -7,9 +7,10 @@ const source=fs.readFileSync(new URL('../js/background.js',import.meta.url),'utf
 function fixture(){
  const node={id:'a',url:'https://example.org/a',title:'Maths',parentId:'from',index:2},classified=structuredClone(node),data={},writes=[],moves=[];let hook=async()=>{};
  const chrome={storage:{local:{async get(keys){return Object.fromEntries((Array.isArray(keys)?keys:[keys]).map(k=>[k,structuredClone(data[k])]));},async set(values){await hook(values,writes.length);writes.push(structuredClone(values));Object.assign(data,structuredClone(values));}}},bookmarks:{async get(){return [structuredClone(node)];},async move(id,{parentId}){assert.equal(data.hq_bookmark_pending_v1.moves[0].phase,'prepared');moves.push(id);node.parentId=parentId;return structuredClone(node);}}};
- const ctx=vm.createContext({chrome,crypto:webcrypto,selfMovedIds:new Set(),setTimeout:()=>{},getBarId:async()=>'1',bookmarkFolderPath:async()=>['Personal']});
+ const timers=[];
+ const ctx=vm.createContext({chrome,crypto:webcrypto,selfMovedIds:new Map(),setTimeout:callback=>timers.push(callback),getBarId:async()=>'1',bookmarkFolderPath:async()=>['Personal']});
  vm.runInContext(source.slice(source.indexOf('async function moveSelf('),source.indexOf('// Queue creation events'))+';this.move=moveSelf',ctx);
- return {node,classified,data,writes,moves,ctx,hook(fn){hook=fn;},move:()=>ctx.move('a','to',classified)};
+ return {node,classified,data,writes,moves,ctx,timers,hook(fn){hook=fn;},move:()=>ctx.move('a','to',classified)};
 }
 function automaticFixture(){
  const f=fixture(),alarms=new Map();let now=1000;
@@ -19,6 +20,46 @@ function automaticFixture(){
  const options={storage:f.ctx.chrome.storage.local,locks:navigator.locks,alarms:{async create(name,value){alarms.set(name,value);},async clear(name){alarms.delete(name);}},sort:entry=>f.ctx.sort(entry),now:()=>now};
  return {...f,alarms,queue:new f.ctx.Queue(options),restart:()=>new f.ctx.Queue(options),advance:milliseconds=>{now+=milliseconds;}};
 }
+function learningListener(f){
+ let handler;const cleared=[];
+ const nativeGet=f.ctx.chrome.bookmarks.get;
+ f.ctx.chrome.bookmarks.get=async id=>id==='manual'?[{id:'manual',title:'Mathematics',parentId:'school'}]:id==='school'?[{id:'school',title:'School & Academics',parentId:'bar'}]:nativeGet(id);
+ f.ctx.chrome.bookmarks.onMoved={addListener:fn=>handler=fn};
+ Object.assign(f.ctx,{safely:(_label,fn)=>fn,BookmarkAutomation:f.queue,withBookmarkLock:async fn=>fn(),bulkBookmarkOperationActive:()=>false,getBarId:async()=>'bar',Classifier:{normalizePath:path=>path.length===2&&path[0]==='School & Academics'&&path[1]==='Mathematics'?path:null,domainOf:()=>'',fingerprint:()=> 'resource:a'},clearBookmarkDecision:async id=>cleared.push(id)});
+ vm.runInContext(source.slice(source.indexOf('chrome.bookmarks.onMoved.addListener'),source.indexOf('chrome.bookmarks.onRemoved.addListener')),f.ctx);
+ return {handler,cleared};
+}
+test('a manual correction after a rejected automatic move still cancels queued work and learns its destination',async()=>{
+ const f=automaticFixture(),listener=learningListener(f);
+ f.data[f.queue.key]=[{id:'a',url:f.node.url,parentId:'from',version:1,attempts:1,nextAt:61000}];
+ f.ctx.chrome.bookmarks.move=async()=>{throw Error('Temporary native move failure');};
+ await assert.rejects(f.move(),/Temporary native move failure/);
+ assert.equal(f.ctx.selfMovedIds.has('a'),true);assert.equal(f.data.hq_bookmark_pending_v1.moves[0].phase,'prepared');
+ f.node.parentId='manual';await listener.handler('a',{oldParentId:'from',parentId:'manual',oldIndex:2,index:0});
+ assert.equal(f.data[f.queue.key].length,0);assert.deepEqual(Array.from(f.data.hq_learned_domains['resource:a']),['School & Academics','Mathematics']);assert.deepEqual(listener.cleared,['a']);
+ assert.equal(f.data.hq_bookmark_pending_v1.moves[0].phase,'prepared','Manual correction must not turn uncertain HQ intent into confirmed Undo');
+});
+test('only the expected automatic source, target and known indexes suppress a move event',async()=>{
+ for(const mismatch of [null,{oldParentId:'other'},{parentId:'manual'},{oldIndex:99},{index:99}]){
+  const f=automaticFixture(),listener=learningListener(f);await f.move();
+  f.data[f.queue.key]=[{id:'a',url:f.node.url,parentId:'from',version:1,attempts:0,nextAt:1000}];
+  f.node.parentId='manual';await listener.handler('a',{oldParentId:'from',parentId:'to',oldIndex:2,index:2,...mismatch});
+  assert.equal(f.data[f.queue.key].length,mismatch?0:1);
+  assert.equal(!!f.data.hq_learned_domains,mismatch!==null);
+  assert.equal(f.ctx.selfMovedIds.has('a'),mismatch!==null);
+ }
+});
+test('an automatic event arriving before the native acknowledgement is matched and old expiry cannot clear a newer marker',async()=>{
+ const f=automaticFixture(),listener=learningListener(f),move=f.ctx.chrome.bookmarks.move;
+ f.ctx.chrome.bookmarks.move=async(...args)=>{const moved=await move(...args);await listener.handler('a',{oldParentId:'from',parentId:'to',oldIndex:2,index:moved.index});return moved;};
+ await f.move();assert.equal(f.ctx.selfMovedIds.has('a'),false);assert.equal(f.data.hq_learned_domains,undefined);
+ const oldTimer=f.timers[0],newMarker={fromParentId:'to',toParentId:'manual'};f.ctx.selfMovedIds.set('a',newMarker);oldTimer();assert.equal(f.ctx.selfMovedIds.get('a'),newMarker);
+});
+test('failure before issuing the native move does not install a suppression marker',async()=>{
+ const f=fixture(),get=f.ctx.chrome.bookmarks.get;let reads=0;
+ f.ctx.chrome.bookmarks.get=async(...args)=>{if(++reads===3)throw Error('Final fresh read failed');return get(...args);};
+ await assert.rejects(f.move(),/Final fresh read failed/);assert.equal(f.ctx.selfMovedIds.has('a'),false);assert.equal(f.moves.length,0);assert.equal(f.data.hq_bookmark_pending_v1.moves[0].phase,'prepared');
+});
 test('temporary native bookmark read failure retains actual automatic work across restart and succeeds on retry',async()=>{
  const f=automaticFixture(),get=f.ctx.chrome.bookmarks.get;let unavailable=true,reads=0;
  f.ctx.chrome.bookmarks.get=async(...args)=>{reads++;if(unavailable)throw Error('Temporary Chrome API access failure');return get(...args);};

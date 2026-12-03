@@ -359,7 +359,9 @@ const Schedule = {
 
     this.renderProfileSelect();
     this.render();
-    if(['focused','tasks'].includes(s.hq_schedule_plan_summary_v1?.kind)&&Array.isArray(s.hq_schedule_plan_draft_v1))await this.restorePlanDraft(s);
+    if(['focused','tasks'].includes(s.hq_schedule_plan_summary_v1?.kind)&&Array.isArray(s.hq_schedule_plan_draft_v1)){
+      try{await this.restorePlanDraft(s);}catch(error){Wallpaper?.toast?.(error.message||'The saved plan preview could not be restored. Retry later.');}
+    }
     if(this._planDraft.length || this._planDraftSummary)this.renderTaskPlan();
 
     // The "current block" highlight in Today view depends on the clock,
@@ -612,29 +614,7 @@ const Schedule = {
     return HQFocusedPlanning.build.call(this, options);
   },
 
-  renderTaskPlan(date = this._planDraft[0]?.dateKey ? new Date(`${this._planDraft[0].dateKey}T12:00:00`) : new Date()) {
-    const panel = document.getElementById("schedule-smart-plan");
-    const list = document.getElementById("schedule-smart-plan-preview");
-    const summaryText=this.focusedPlanSummaryText();
-    const remaining=this._planDraftSummary?.unscheduled||[];
-    const warning=summaryText?`<li class="empty-state">${escapeHtml(summaryText)}</li>`:'';
-    const unscheduled=remaining.map(item=>`<li><div><strong>Unscheduled: ${escapeHtml(item.label)}</strong><small>${escapeHtml(String(item.minutes))} minutes still required${this._planDraftSummary?.kind==='tasks'?'; partial work is not completion.':'; no complete session fits this preview.'}</small></div></li>`).join('');
-    panel.classList.remove("hidden");
-    if (!this._planDraft.length) {
-      list.innerHTML = warning+unscheduled+`<li class="empty-state">${this._planDraftSummary?.kind==='tasks'?'No usable task block fits.':'No whole session fits.'} Free a timetable block or review your requested duration.</li>`;
-      document.getElementById("schedule-apply-plan-btn").disabled = true;
-      document.getElementById("schedule-plan-capacity").textContent = summaryText||"0 blocks proposed";
-      return;
-    }
-    document.getElementById("schedule-apply-plan-btn").disabled = false;
-    const total = this._planDraft.reduce((sum, item) => sum + this.toMinutes(item.e) - this.toMinutes(item.s), 0);
-    const dates = [...new Set(this._planDraft.map(item => item.dateKey))];
-    const span = dates.length === 1
-      ? this.fromPlanDate(dates[0])
-      : `${this.fromPlanDate(dates[0])} → ${this.fromPlanDate(dates.at(-1))}`;
-    document.getElementById("schedule-plan-capacity").textContent = `${span} · ${total} min · ${this._planDraft.length} blocks${summaryText?' · '+summaryText:''}`;
-    list.innerHTML = warning+this._planDraft.map(item => `<li><span><b>${escapeHtml(this.fromPlanDate(item.dateKey))}</b>${escapeHtml(item.s)}–${escapeHtml(item.e)}</span><div><strong>${escapeHtml(item.text)}</strong><small>${escapeHtml(item.slot)} · ${escapeHtml(item.reason)}</small></div></li>`).join("")+unscheduled;
-  },
+  renderTaskPlan(date) { if(typeof HQFocusedPlanning!=='undefined')return HQFocusedPlanning.render.call(this,date); },
 
   fromPlanDate(dateKey) {
     const date = new Date(`${dateKey}T12:00:00`);

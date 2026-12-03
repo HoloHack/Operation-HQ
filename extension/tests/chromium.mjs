@@ -535,16 +535,32 @@ try{
        await Schedule.buildTaskPlan();
        const blocks=Schedule._planDraft.map(item=>({text:item.text,s:item.s,e:item.e}));
        const message=document.getElementById('schedule-smart-plan-preview').textContent;
+       const calKeys=['hq_calendar_events','hq_calendar_details_v2','hq_calendar_revision_v1'];
+       const beforeTaskRace=JSON.stringify(await chrome.storage.local.get(calKeys)),reviewedDraft=Schedule._planDraft,reviewedTasks=structuredClone(Tasks.data);
+       let release,ready;const acquired=new Promise(resolve=>ready=resolve);
+       const hold=navigator.locks.request('hq-planning-write',async()=>{ready();await new Promise(resolve=>release=resolve);await chrome.storage.local.set({hq_tasks:reviewedTasks.map(task=>task.id==='ordinary-high'?{...task,done:true}:task)});});
+       await acquired;let raceResult,taskWriteQueued=false;
+       try{
+         const attempt=Schedule.applyTaskPlan().then(()=>({error:''}),error=>({error:error.message}));
+         const until=Date.now()+5000;
+         while(Date.now()<until){if((await navigator.locks.query()).pending.some(lock=>lock.name==='hq-planning-write')){taskWriteQueued=true;break;}await new Promise(resolve=>setTimeout(resolve,10));}
+         release();await hold;raceResult=await attempt;
+       }finally{release?.();await hold;}
+       const taskRaceNoWrites=beforeTaskRace===JSON.stringify(await chrome.storage.local.get(calKeys));
+       const taskRaceKeptPreview=Schedule._planDraft===reviewedDraft;
+       Tasks.data=reviewedTasks;await navigator.locks.request('hq-planning-write',()=>chrome.storage.local.set({hq_tasks:reviewedTasks}));
+       await Schedule.buildTaskPlan();
        await Schedule.applyTaskPlan();
        const receipt=(await chrome.storage.local.get('hq_schedule_plan_undo_v1')).hq_schedule_plan_undo_v1;
        const later=await CalendarRepository.addLegacy(dateKey,'Synthetic unrelated ordinary event');
        await Schedule.undoTaskPlan();
        const kept=(await CalendarRepository.readState()).events[dateKey]||[];
        await CalendarRepository.undo(later.inverse);await CalendarRepository.undo(busy.inverse);
-       return {blocks,message,inverseCount:receipt?.inverse?.length,kept};
+       return {blocks,message,inverseCount:receipt?.inverse?.length,kept,taskWriteQueued,taskRaceError:raceResult.error,taskRaceNoWrites,taskRaceKeptPreview};
      });
      assert.deepEqual(ordinary.blocks,[{text:'Synthetic high task',s:'16:00',e:'16:15'},{text:'Synthetic low task',s:'17:30',e:'17:55'}]);
      assert.match(ordinary.message,/partial/i);assert.equal(ordinary.inverseCount,2);
+     assert.equal(ordinary.taskWriteQueued,true);assert.match(ordinary.taskRaceError,/Tasks changed/i);assert.equal(ordinary.taskRaceNoWrites,true);assert.equal(ordinary.taskRaceKeptPreview,true);
      assert.deepEqual(ordinary.kept,['HQ plan 17:00–17:30: Synthetic existing commitment','Synthetic unrelated ordinary event']);
      await fresh.evaluate(async()=>{
        const tomorrow=new Date();tomorrow.setDate(tomorrow.getDate()+1);

@@ -171,3 +171,61 @@ test('malformed profile guards or persisted non-JSON profiles reject without wri
     await assert.rejects(f.repo.transaction([guard(0),profileGuard(),add('Not applied')]));assert.deepEqual(f.data,before);assert.equal(f.writes.length,0);
   }
 });
+
+const reviewedTask={id:'math',text:'Maths practice',priority:'high',estMinutes:25,venture:'Maths'};
+const taskBasis=JSON.stringify({tasks:[{created:null,done:false,dueAt:null,estMinutes:25,id:'math',priority:'high',text:'Maths practice',venture:'Maths'}]});
+const taskGuard=()=>({type:'assertScheduleTasks',ids:['math'],basis:taskBasis});
+function seedTasks(f){seedProfile(f);f.data.hq_tasks=[structuredClone(reviewedTask),{id:'other',text:'Unrelated task',done:false}];}
+const taskBatch=()=>[guard(0),profileGuard(),taskGuard(),add('Reviewed task session'),{type:'recordScheduleUndo'}];
+
+test('task precondition matches the planner basis, ignores unrelated task edits and adds only event inverses',async()=>{
+  const context=vm.createContext({});
+  vm.runInContext(readFileSync(new URL('../js/focused-planning.js',import.meta.url),'utf8'),context);
+  context.tasks=[structuredClone(reviewedTask)];
+  assert.equal(vm.runInContext('HQFocusedPlanning.taskBasis(tasks,["math"])',context),taskBasis);
+  const f=fixture();seedTasks(f);f.data.hq_tasks.reverse();f.data.hq_tasks[0].text='Changed unrelated task';
+  const before=structuredClone(f.data),check=await f.repo.transaction([guard(0),profileGuard(),taskGuard()]);
+  assert.equal(check.inverse.length,0);assert.equal(check.state.revision,0);assert.equal(f.writes.length,0);assert.deepEqual(f.data,before);
+  const result=await f.repo.transaction(taskBatch());assert.equal(f.writes.length,1);assert.equal(result.inverse.length,1);assert.equal(result.inverse[0].type,'removeLegacy');
+  assert.deepEqual(f.data.hq_schedule_plan_undo_v1.inverse,JSON.parse(JSON.stringify(result.inverse)));
+  await f.repo.addLegacy('2026-11-30','Later unrelated event');f.data.hq_tasks[0].text='Another unrelated edit';
+  await f.repo.undo(result.inverse);assert.deepEqual(f.data.hq_calendar_events,{'2026-11-30':['Later unrelated event']});assert.equal(f.data.hq_tasks[0].text,'Another unrelated edit');
+});
+
+test('selected task changes while Apply waits for the shared authority lock reject without Calendar or Undo writes',async()=>{
+  for(const change of [task=>task.text='Changed text',task=>task.done=true,task=>task.estMinutes=60,task=>task.priority='low',task=>task.venture='Science',task=>task.dueAt='2026-12-03',task=>task.created=123]){
+    const f=fixture(navigator.locks);seedTasks(f);let release,entered;
+    const hold=new Promise(resolve=>release=resolve),started=new Promise(resolve=>entered=resolve);
+    const edit=navigator.locks.request('hq-planning-write',async()=>{entered();await hold;change(f.data.hq_tasks[0]);});
+    await started;const apply=f.repo.transaction(taskBatch());release();await edit;const before=structuredClone(f.data);
+    await assert.rejects(apply,/Tasks changed after preview/);assert.deepEqual(f.data,before);assert.equal(f.writes.length,0);
+  }
+});
+
+test('missing, duplicated, completed or invalid selected saved tasks refuse the entire guarded batch',async()=>{
+  for(const change of [f=>delete f.data.hq_tasks,f=>f.data.hq_tasks={},f=>f.data.hq_tasks=[],f=>f.data.hq_tasks.push(structuredClone(reviewedTask)),f=>f.data.hq_tasks[0].done=true,f=>f.data.hq_tasks[0].text='',f=>f.data.hq_tasks[0].estMinutes=NaN,f=>f.data.hq_tasks[0].id='different']){
+    const f=fixture();seedTasks(f);change(f);const before=structuredClone(f.data);
+    await assert.rejects(f.repo.transaction(taskBatch()));assert.deepEqual(f.data,before);assert.equal(f.writes.length,0);
+  }
+});
+
+test('malformed task guard arguments and extra properties fail closed without writes',async()=>{
+  for(const changes of [{ids:null},{ids:[]},{ids:['math','math']},{ids:Array.from({length:6},(_,i)=>String(i))},{ids:[null]},{ids:['']},{ids:['__proto__']},{basis:null},{basis:0},{basis:'x'.repeat(10001)},{extra:'not allowed'}]){
+    const f=fixture();seedTasks(f);const before=structuredClone(f.data);
+    await assert.rejects(f.repo.transaction([guard(0),{...taskGuard(),...changes},add('Not applied')]));
+    assert.deepEqual(f.data,before);assert.equal(f.writes.length,0);
+  }
+});
+
+test('task precondition quota failure preserves the prior calendar and Undo and permits same-revision retry',async()=>{
+  const f=fixture();seedTasks(f);f.data.hq_schedule_plan_undo_v1={inverse:[{type:'sentinel'}],createdAt:1};const before=structuredClone(f.data);
+  f.hooks.write=async()=>{throw Error('Quota');};await assert.rejects(f.repo.transaction(taskBatch()),/Quota/);assert.deepEqual(f.data,before);assert.equal(f.writes.length,0);
+  f.hooks.write=async()=>{};await f.repo.transaction(taskBatch());assert.equal(f.data.hq_calendar_revision_v1,1);assert.equal(f.data.hq_schedule_plan_undo_v1.inverse.length,1);
+});
+
+test('durable schedule Undo rejects misplaced task preconditions rather than accepting arbitrary guard order',async()=>{
+  for(const actions of [[guard(0),taskGuard(),add('Not applied'),{type:'recordScheduleUndo'}],[guard(0),profileGuard(),add('Not applied'),taskGuard(),{type:'recordScheduleUndo'}],[guard(0),profileGuard(),taskGuard(),taskGuard(),add('Not applied'),{type:'recordScheduleUndo'}]]){
+    const f=fixture();seedTasks(f);const before=structuredClone(f.data);
+    await assert.rejects(f.repo.transaction(actions),/guarded schedule-add/);assert.deepEqual(f.data,before);assert.equal(f.writes.length,0);
+  }
+});

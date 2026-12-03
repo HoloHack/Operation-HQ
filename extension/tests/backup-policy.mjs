@@ -26,3 +26,20 @@ test('valid Calendar details and optional legacy collections round-trip without 
  const data={hq_calendar_details_v2:{club:{id:'club',start:'16:00',end:'17:00',occurrences:[{dateKey:'2026-12-02',text:'Club'}]}},hq_calendar_events:{'2026-12-02':['Club']}};
  assert.deepEqual(JSON.parse(JSON.stringify(policy.restore({format:'operation-hq-workspace',data}))),data);assert.equal(JSON.stringify(policy.restore({hq_calendar_details_v2:{}})),JSON.stringify({hq_calendar_details_v2:{}}));
 });
+test('every Calendar detail event needs a plain record and an occurrences array before restore',()=>{
+ let writes=0;const write=input=>{const approved=policy.restore(input);writes++;return approved;};
+ for(const event of [{},42,null,[],{occurrences:'x'},{occurrences:null},{occurrences:{}},new Date(),Object.create({occurrences:[]})])for(const full of [false,true]){
+  const data={hq_calendar_details_v2:{event}};if(full){data.hq_calendar_events={'2030-01-01':['Existing']};data.hq_calendar_entry_ids_v1={};}
+  assert.throws(()=>write(data),/Calendar backup/);
+ }
+ assert.equal(writes,0);
+ const valid={hq_calendar_details_v2:{empty:{occurrences:[]},club:{id:'club',allDay:true,occurrences:[{dateKey:'2030-01-01',text:'Club'}]}}};assert.equal(JSON.stringify(write(valid)),JSON.stringify(valid));assert.equal(writes,1);
+});
+test('timed backup occurrences obey the planner time contract without rejecting all-day or empty series',()=>{
+ let writes=0;const write=input=>{const approved=policy.restore(input);writes++;return approved;};
+ for(const times of [{start:'10:00',end:'10:00'},{start:'11:00',end:'10:00'},{start:'10:00'},{end:'11:00'},{start:'10:00',end:'10:0.5'},{start:'24:00',end:'25:00'},{start:['10:00'],end:'11:00'}]){
+  for(const full of [false,true]){const data={hq_calendar_details_v2:{bad:{...times,allDay:false,occurrences:[{dateKey:'2030-01-01',text:'Bad'}]}}};if(full)data.hq_calendar_events={'2030-01-01':['Keep']};assert.throws(()=>write(data),/Calendar backup/);}
+ }
+ assert.equal(writes,0);
+ for(const event of [{start:'10:00',end:'11:00',occurrences:[{dateKey:'2030-01-01',text:'Valid'}]},{allDay:true,occurrences:[{dateKey:'2030-01-01',text:'All day'}]},{occurrences:[]}])assert.deepEqual(JSON.parse(JSON.stringify(write({hq_calendar_details_v2:{event}}))),{hq_calendar_details_v2:{event}});
+});
