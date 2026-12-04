@@ -25,6 +25,7 @@ const forbiddenAtBoot = [
   "js/calendar.js",
   "js/notes-editor.js",
   "js/daily-planner.js",
+  "js/focused-planning.js",
   "js/assessment-intake.js",
 ];
 forbiddenAtBoot.forEach(file => assert(!core.includes(file), `${file} must remain demand-loaded`));

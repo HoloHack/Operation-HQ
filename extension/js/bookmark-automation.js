@@ -19,7 +19,21 @@ class BookmarkAutoQueue {
     await this.wake();
   }
   async changed(id,change){let found=false;await this.edit(items=>items.map(v=>{if(v.id!==String(id))return v;found=true;return {...v,url:change.url||v.url,version:v.version+1,attempts:0,nextAt:this.now()};}));if(found)await this.wake();}
-  async cancel(id){await this.edit(items=>items.filter(v=>v.id!==String(id)));await this.schedule();await this.publish();}
+  async cancel(id,node){
+    const ids=new Set([String(id)]),pending=node?.id===String(id)?[node]:[],seen=new Set();
+    // Chrome emits one removal notification for a recursively deleted folder.
+    // Only its supplied, parent-linked subtree authorizes descendant cleanup.
+    while(pending.length){
+      const current=pending.pop();
+      if(!current||typeof current.id!=='string'||!current.id||current.id.length>120||seen.has(current)||seen.size>=20000)throw Error('Removed bookmark subtree could not be verified; queued work was kept.');
+      seen.add(current);ids.add(current.id);
+      if(current.children!==undefined){
+        if(!Array.isArray(current.children)||current.children.length>20000-seen.size-pending.length)throw Error('Removed bookmark subtree could not be verified; queued work was kept.');
+        for(const child of current.children){if(!child||child.parentId!==current.id)throw Error('Removed bookmark subtree could not be verified; queued work was kept.');pending.push(child);}
+      }
+    }
+    await this.edit(items=>items.filter(v=>!ids.has(v.id)));await this.schedule();await this.publish();
+  }
   async retry(){await this.edit(items=>items.map(v=>({...v,version:v.version+1,attempts:0,nextAt:this.now()})));return this.wake();}
   async publish(extra={}){
     const saved=await this.storage.get(['hq_realtime_sort_enabled',this.statusKey]),items=await this.read();

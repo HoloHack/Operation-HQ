@@ -38,6 +38,33 @@ test('persistent Chrome errors stop automatic polling after three attempts',asyn
 });
 test('cancelling the last waiting link clears its alarm immediately',async()=>{const f=fixture();f.busy(true);await f.queue.enqueue('one',bm);await f.queue.cancel('one');assert(!f.alarms.has(f.queue.alarm));});
 
+test('one folder removal cancels its verified nested queue entries without resurrecting them after restart',async()=>{
+ const f=fixture();f.busy(true);for(const id of ['root','child','deep','unrelated'])await f.queue.enqueue(id,bm);
+ const node={id:'root',children:[{id:'child',parentId:'root',url:bm.url},{id:'nested',parentId:'root',children:[{id:'deep',parentId:'nested',url:bm.url}]}]};
+ let queueWrites=0;const set=f.queue.storage.set;f.queue.storage.set=async values=>{if(Object.hasOwn(values,f.queue.key))queueWrites++;return set(values);};
+ await f.queue.cancel('root',node);assert.equal(queueWrites,1);assert.deepEqual(Array.from(f.data[f.queue.key],entry=>entry.id),['unrelated']);
+ f.busy(false);await f.restart().wake();assert.deepEqual(f.calls.map(entry=>entry.id),['unrelated']);assert.equal(f.data[f.queue.key].length,0);
+});
+test('missing or mismatched removal subtree only authorizes root cancellation',async()=>{
+ for(const node of [undefined,{id:'other',children:[{id:'child',parentId:'other'}]},{id:'root'}]){
+  const f=fixture();f.busy(true);for(const id of ['root','child'])await f.queue.enqueue(id,bm);await f.queue.cancel('root',node);assert.deepEqual(Array.from(f.data[f.queue.key],entry=>entry.id),['child']);
+ }
+});
+test('malformed, cyclic or oversized removal subtrees preserve all queued bytes',async()=>{
+ const cycle={id:'root',parentId:'child',children:[]},child={id:'child',parentId:'root',children:[cycle]};cycle.children.push(child);
+ for(const node of [{id:'root',children:[{id:'unrelated',parentId:'elsewhere'}]},{id:'root',children:'bad'},cycle,{id:'root',children:Array.from({length:20000},(_,i)=>({id:'child'+i,parentId:'root'}))}]){
+  const f=fixture();f.busy(true);await f.queue.enqueue('root',bm);const before=structuredClone(f.data[f.queue.key]);await assert.rejects(f.queue.cancel('root',node),/could not be verified/);assert.deepEqual(f.data[f.queue.key],before);
+ }
+});
+test('deep removal traversal is iterative and retains a concurrent unrelated queue update',async()=>{
+ const f=fixture();f.busy(true);for(const id of ['root','deep','unrelated'])await f.queue.enqueue(id,bm);
+ const node={id:'root',children:[]};let parent=node;for(let i=0;i<3000;i++){const child={id:i===2999?'deep':'level'+i,parentId:parent.id,children:[]};parent.children.push(child);parent=child;}
+ f.queue.locks=navigator.locks;const other=new Queue(f.queue);let enter,release;const entered=new Promise(resolve=>enter=resolve),gate=new Promise(resolve=>release=resolve);const set=f.queue.storage.set;let hold=true;
+ f.queue.storage.set=async values=>{if(Object.hasOwn(values,f.queue.key)&&hold){hold=false;enter();await gate;}return set(values);};
+ const removal=f.queue.cancel('root',node);await entered;const update=other.edit(items=>items.map(entry=>entry.id==='unrelated'?{...entry,version:entry.version+1,url:'https://example.org/updated'}:entry));release();await Promise.all([removal,update]);
+ assert.deepEqual(Array.from(f.data[f.queue.key],entry=>[entry.id,entry.version,entry.url]),[['unrelated',2,'https://example.org/updated']]);
+});
+
 test('overlapping wake callers await the follow-up pass before acknowledging completion',async()=>{
  const f=fixture();f.queue.schedule=async()=>{};
  let finishFirst,finishSecond,signalFirst,signalSecond,calls=0;

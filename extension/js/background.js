@@ -33,6 +33,17 @@ async function withBookmarkLock(operation) {
   });
 }
 
+// Learning only updates correction metadata. It must wait for mutations but
+// must not erase or bypass their recovery journal.
+async function withBookmarkLearningLock(operation) {
+  if (!globalThis.navigator?.locks?.request) throw new Error("Bookmark coordination is unavailable; correction was not learned.");
+  return navigator.locks.request("hq-bookmark-mutations", operation);
+}
+
+function matchesPendingBookmarkMove(journal,id,info) {
+  return journal?.moves?.some(move=>String(move.id)===String(id)&&String(move.fromParentId)===String(info?.oldParentId)&&String(move.toParentId)===String(info?.parentId)&&(!Number.isInteger(move.fromIndex)||move.fromIndex===info?.oldIndex)&&(!Number.isInteger(move.toIndex)||move.toIndex===info?.index));
+}
+
 // The service worker is the sole Context Bus writer. Every tab sends a
 // narrow patch here; commits are serialized inside ContextBus and merge
 // against the newest persisted revision before writing.
@@ -55,34 +66,41 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 const INBOX_NAME = "Inbox";
 const BOOKMARK_MANAGED_KEY = "hq_bookmark_managed_folders_v2";
 const BOOKMARK_DECISIONS_KEY = "hq_bookmark_decisions_v1";
-const selfMovedIds = new Set(); // bookmark IDs we just moved ourselves — ignore the resulting onMoved event
-let bookmarkDecisionWrite = Promise.resolve();
-
+const selfMovedIds = new Map(); // Expected automatic move events, not blanket suppression by ID.
 function updateBookmarkDecisions(mutator) {
-  bookmarkDecisionWrite = bookmarkDecisionWrite.catch(() => {}).then(async () => {
-    const saved = await chrome.storage.local.get(BOOKMARK_DECISIONS_KEY);
-    const current = Array.isArray(saved[BOOKMARK_DECISIONS_KEY]) ? saved[BOOKMARK_DECISIONS_KEY] : [];
-    const next = mutator(current).filter(item => item?.bm?.id && item?.bm?.url);
-    await chrome.storage.local.set({ [BOOKMARK_DECISIONS_KEY]:next });
-  });
-  return bookmarkDecisionWrite;
+  return Classifier.updateDecisionStore(mutator);
 }
 
-function markBookmarkDecision(bookmark, result) {
-  return updateBookmarkDecisions(current => [
+async function markBookmarkDecision(bookmark, result) {
+  return updateBookmarkDecisions(async current => {
+    let live;try{[live]=await chrome.bookmarks.get(String(bookmark.id));}catch{return current;}
+    if (!await Classifier.decisionRecordMatches({bm:bookmark}, live)) return current;
+    const resourceIdentity = await Classifier.decisionIdentity(bookmark);
+    return [
     ...current.filter(item => String(item.bm.id) !== String(bookmark.id)),
     {
+      resourceIdentity,
       bm:{ id:String(bookmark.id), title:String(bookmark.title || "").slice(0,500), url:String(bookmark.url || "").slice(0,3000), parentId:String(bookmark.parentId || ""), sourcePath:Array.isArray(bookmark.sourcePath) ? bookmark.sourcePath.slice(0,12) : [] },
       reasons:(result?.reasons || ["more topic evidence needed"]).map(String).slice(0,6),
       suggestedPath:Classifier.normalizePath(result?.path, { allowOperational:false }),
       candidates:(result?.candidates || []).slice(0,3),
       createdAt:Date.now(),
     },
-  ]);
+    ];
+  });
 }
 
-function clearBookmarkDecision(id) {
-  return updateBookmarkDecisions(current => current.filter(item => String(item.bm.id) !== String(id)));
+function clearBookmarkDecision(id, expectedBookmark) {
+  return updateBookmarkDecisions(async current => {
+    let live;try{[live]=await chrome.bookmarks.get(String(id));}catch{}
+    const next=[];
+    for(const item of current){
+      if(String(item.bm.id)!==String(id)){next.push(item);continue;}
+      const remove=expectedBookmark ? await Classifier.decisionRecordMatches(item, expectedBookmark) : !await Classifier.decisionRecordMatches(item, live);
+      if(!remove)next.push(item);
+    }
+    return next;
+  });
 }
 
 function bulkBookmarkOperationActive(value) {
@@ -296,44 +314,68 @@ async function scanLegitFolders(barId) {
   return legit;
 }
 
-async function moveSelf(id, parentId) {
+async function moveSelf(id, parentId, classifiedBookmark) {
+  // Destination authority belongs to the resource that was classified, not a
+  // fresh snapshot taken after the owner may have edited its title or URL.
+  const expected = classifiedBookmark && { id:String(classifiedBookmark.id), url:classifiedBookmark.url, title:classifiedBookmark.title, parentId:String(classifiedBookmark.parentId) };
+  if (!expected?.url || expected.id !== String(id)) throw Error("Automatic sort needs its classified bookmark snapshot.");
+  const matches = node => node?.url === expected.url && node.title === expected.title && String(node.parentId) === expected.parentId;
   const [bookmark] = await chrome.bookmarks.get(id);
-  const saved = await chrome.storage.local.get(["hq_bookmark_undo_v2", "hq_bookmark_undo"]);
+  if (!matches(bookmark)) throw Error("Bookmark changed before automatic sort.");
+  const saved = await chrome.storage.local.get(["hq_bookmark_undo_v2", "hq_bookmark_undo", "hq_bookmark_pending_v1"]);
+  if (saved.hq_bookmark_pending_v1?.moves?.length) throw Error("An interrupted sort needs recovery review before another move.");
+  const fromPath = await bookmarkFolderPath(bookmark.parentId, await getBarId());
+  const [current] = await chrome.bookmarks.get(id);
+  if (!matches(current)) throw Error("Bookmark changed before automatic sort.");
   const transaction = {
     id: crypto.randomUUID(), kind: "automatic-sort", createdAt: Date.now(),
-    moves: [{ id, url: bookmark.url, fromParentId: bookmark.parentId, fromIndex: bookmark.index,
-      fromPath: await bookmarkFolderPath(bookmark.parentId, await getBarId()), toParentId: parentId }],
+    moves: [{ id, url: current.url, fromParentId: current.parentId, fromIndex: current.index,
+      fromPath, toParentId: parentId, phase: "prepared" }],
   };
   await chrome.storage.local.set({ hq_bookmark_pending_v1: transaction });
-  selfMovedIds.add(id);
+  const moveMarker={fromParentId:String(current.parentId),fromIndex:current.index,toParentId:String(parentId)};
   try {
-    await chrome.bookmarks.move(id, { parentId });
+    const [latest] = await chrome.bookmarks.get(id);
+    if (!matches(latest) || latest.index !== current.index) throw Error("Bookmark changed while automatic recovery was recorded.");
+    selfMovedIds.set(id,moveMarker);
+    const moved = await chrome.bookmarks.move(id, { parentId });
+    if (!moved || String(moved.id) !== String(id) || moved.url !== current.url || moved.title !== current.title || String(moved.parentId) !== String(parentId)) throw Error("Automatic move acknowledgement could not be verified. Review recovery.");
+    if(Number.isInteger(moved.index))moveMarker.toIndex=moved.index;
+    transaction.moves[0].phase = "applied";
+    // Failure leaves the durable prepared record uncertain, never promoted by
+    // merely observing that the bookmark happens to be in the target folder.
+    await chrome.storage.local.set({ hq_bookmark_pending_v1: transaction });
     const stack = Array.isArray(saved.hq_bookmark_undo_v2) ? saved.hq_bookmark_undo_v2 :
       (saved.hq_bookmark_undo?.length ? [{ id: "legacy-sort", kind: "legacy-sort", moves: saved.hq_bookmark_undo }] : []);
     await chrome.storage.local.set({ hq_bookmark_undo_v2: [...stack, transaction].slice(-8), hq_bookmark_pending_v1: null, hq_bookmark_undo: [] });
-  } finally { setTimeout(() => selfMovedIds.delete(id), 3000); }
+  } finally { setTimeout(() => {if(selfMovedIds.get(id)===moveMarker)selfMovedIds.delete(id);}, 3000); }
 }
 
 // Queue creation events before competing for the shared mutation lock.
 async function sortAutomaticBookmark(entry) {
-  let current;try{[current]=await chrome.bookmarks.get(entry.id);}catch{return {done:true,outcome:'deleted'};}
+  // A rejected Chrome read is not proof of deletion. Let the durable queue
+  // retry API/access failures; onRemoved separately cancels deleted records.
+  const [current]=await chrome.bookmarks.get(entry.id);
+  if(!current)return {done:true,outcome:'deleted'};
   if(!current?.url||current.url!==entry.url||String(current.parentId)!==entry.parentId)return {done:true,outcome:'changed-by-owner'};
   const barId=await getBarId();let ancestor=current.parentId,inside=false;
-  for(let depth=0;ancestor&&depth<32;depth++){if(ancestor===barId){inside=true;break;}try{const [folder]=await chrome.bookmarks.get(ancestor);ancestor=folder?.parentId;}catch{break;}}
+  for(let depth=0;ancestor&&depth<32;depth++){if(ancestor===barId){inside=true;break;}const [folder]=await chrome.bookmarks.get(ancestor);if(!folder)throw Error('Bookmark ancestor could not be verified. Retry automatic sorting.');ancestor=folder.parentId;}
+  if(!inside&&ancestor)throw Error('Bookmark ancestry exceeded the verification limit. No bookmark was moved.');
   if(!inside||Classifier.shouldNeverSort(current.title))return {done:true,outcome:'outside-sort-scope',title:current.title};
   const saved=await chrome.storage.local.get(['hq_learned_domains','hq_bookmark_evidence_v1']);
   const bm={...current,sourcePath:await bookmarkFolderPath(current.parentId,barId)};
   // Reuse only already-authorized cached metadata; never fetch arbitrary pages automatically.
-  let cacheKey;try{const u=new URL(bm.url);u.hash='';cacheKey='url:'+u.href;}catch{}
+  let cacheKey;try{const u=new URL(bm.url);if(!/^#!?\//.test(u.hash))u.hash='';cacheKey='url:'+u.href;}catch{}
   const cached=cacheKey&&saved.hq_bookmark_evidence_v1?.[cacheKey];
-  const evidence=cached&&Date.now()-cached.at<7*86400000?String(cached.text||'').slice(0,2400):'';
+  const evidenceAge=Date.now()-cached?.at;
+  const evidence=cached?.schema===2&&cached.resourceKey===cacheKey&&typeof cached.text==='string'&&Number.isFinite(evidenceAge)&&evidenceAge>=0&&evidenceAge<7*86400000?cached.text.slice(0,2400):'';
   const result=Classifier.classify({...bm,title:[bm.title,evidence].filter(Boolean).join(' ')},saved.hq_learned_domains||{},await scanLegitFolders(barId));
   const path=Classifier.normalizePath(result.path,{allowOperational:false});
   if(path&&result.confidence==='high'){
     const parent=await getOrCreateFolderPath(path,barId),[latest]=await chrome.bookmarks.get(entry.id);
     if(latest.url!==entry.url||String(latest.parentId)!==entry.parentId||latest.title!==current.title)return {done:false,outcome:'changed-during-read',title:latest.title};
-    if(String(parent)!==String(latest.parentId))await moveSelf(entry.id,parent);
-    await clearBookmarkDecision(entry.id);return {done:true,outcome:'sorted',title:latest.title};
+    if(String(parent)!==String(latest.parentId))await moveSelf(entry.id,parent,current);
+    await clearBookmarkDecision(entry.id, current);return {done:true,outcome:'sorted',title:latest.title};
   }
   await markBookmarkDecision(bm,result);return {done:false,outcome:'needs-evidence',title:bm.title};
 }
@@ -351,15 +393,22 @@ void BookmarkAutomation.wake().catch(error=>recordBackgroundError('Bookmark auto
 
 // --- Learn from manual re-files ---
 chrome.bookmarks.onMoved.addListener(safely("Bookmark learning", async (id, moveInfo) => {
-  if (selfMovedIds.has(id)) { selfMovedIds.delete(id); return; } // our own real-time move
+  const own=selfMovedIds.get(id);
+  // Chrome supplies no actor ID. An identical source/destination event is
+  // indistinguishable, but unrelated owner moves must never be swallowed.
+  if(own&&String(moveInfo?.oldParentId)===own.fromParentId&&String(moveInfo?.parentId)===own.toParentId&&(!Number.isInteger(own.fromIndex)||moveInfo?.oldIndex===own.fromIndex)&&(!Number.isInteger(own.toIndex)||moveInfo?.index===own.toIndex)){selfMovedIds.delete(id);return;}
+  const initial=await chrome.storage.local.get(['hq_bulk_sort_active','hq_bookmark_pending_v1']);
+  if(bulkBookmarkOperationActive(initial.hq_bulk_sort_active)||matchesPendingBookmarkMove(initial.hq_bookmark_pending_v1,id,moveInfo))return;
+  const [expected]=await chrome.bookmarks.get(id);
+  if(!expected?.url||String(expected.parentId)!==String(moveInfo?.parentId))return;
   await BookmarkAutomation.cancel(id); // a later manual move wins
-  return withBookmarkLock(async () => {
-  const { hq_bulk_sort_active } = await chrome.storage.local.get("hq_bulk_sort_active");
-  if (bulkBookmarkOperationActive(hq_bulk_sort_active)) return; // ignore moves happening during a current bulk transaction
+  return withBookmarkLearningLock(async () => {
+  const saved=await chrome.storage.local.get(['hq_bulk_sort_active','hq_bookmark_pending_v1']);
+  if(bulkBookmarkOperationActive(saved.hq_bulk_sort_active)||matchesPendingBookmarkMove(saved.hq_bookmark_pending_v1,id,moveInfo))return;
 
-  let bm;
-  try { [bm] = await chrome.bookmarks.get(id); } catch { return; }
-  if (!bm.url) return; // folder move, not a bookmark — not learnable
+  const [bm]=await chrome.bookmarks.get(id);
+  const unchanged=node=>node?.url===expected.url&&node.title===expected.title&&String(node.parentId)===String(expected.parentId);
+  if(!unchanged(bm))return;
 
   // walk up to build the (root, subfolder) path relative to the bar
   const barId = await getBarId();
@@ -372,7 +421,7 @@ chrome.bookmarks.onMoved.addListener(safely("Bookmark learning", async (id, move
     cur = parent;
     if (path.length > 3) break; // safety cap, avoid runaway loops on odd trees
   }
-  if (!path.length) return; // moved to bar root, not a meaningful category
+  if (!path.length||String(cur.parentId)!==String(barId)) return;
 
   // Manual learning is intentionally limited to the same curated taxonomy
   // as automatic sorting. Dragging into a personal folder, a deep hierarchy,
@@ -380,8 +429,9 @@ chrome.bookmarks.onMoved.addListener(safely("Bookmark learning", async (id, move
   const validatedPath = Classifier.normalizePath(path, { allowOperational: false });
   if (!validatedPath) return;
 
-  const domain = Classifier.domainOf(bm.url);
   const { hq_learned_domains } = await chrome.storage.local.get("hq_learned_domains");
+  const [latest]=await chrome.bookmarks.get(id);
+  if(!unchanged(latest))return;
   const map = hq_learned_domains || {};
   // Learn the specific site/path fingerprint, never a whole platform. A
   // GitHub AI repo, YouTube maths lesson and TikTok message handoff can all
@@ -392,8 +442,8 @@ chrome.bookmarks.onMoved.addListener(safely("Bookmark learning", async (id, move
   });
 }));
 
-chrome.bookmarks.onRemoved.addListener(safely("Bookmark decision cleanup", async id => {
-  await BookmarkAutomation.cancel(id);
+chrome.bookmarks.onRemoved.addListener(safely("Bookmark decision cleanup", async (id,removeInfo) => {
+  await BookmarkAutomation.cancel(id,removeInfo?.node);
   await clearBookmarkDecision(id);
 }));
 

@@ -300,7 +300,7 @@ const LazyFeatures = {
       await AssessmentIntake.init();
       await StudyOS.init();
     }, ["js/local-ai.js", "js/exam-countdown.js", "js/calendar.js", "js/assignments.js", "js/assessment-intake.js", "js/study-os.js"]],
-    "settings-drawer": ["Advanced settings", () => initializeAdvancedSettings(), ["js/local-ai.js", "js/hq-intelligence.js", "js/research-link.js", "js/research-nudge.js", "js/backup-crypto.js", "js/integration-health.js"]],
+    "settings-drawer": ["Advanced settings", () => initializeAdvancedSettings(), ["js/classifier.js", "js/bookmark-evaluation.js", "js/local-ai.js", "js/hq-intelligence.js", "js/research-link.js", "js/research-nudge.js", "js/backup-crypto.js", "js/integration-health.js"]],
   },
 
   async ensure(panelId, { allowInSafeMode = false } = {}) {
@@ -533,6 +533,7 @@ async function wireLocalAI() {
   const profileDetail = document.getElementById("local-ai-profile-detail");
   if (!btn) return;
   await LocalAI.loadPreference();
+  LocalAI.mountBookmarkEvaluationUI?.();
   if (profileSelect) profileSelect.value = LocalAI.profileId;
 
   function renderProfile() {
@@ -568,13 +569,18 @@ async function wireLocalAI() {
   }
 
   if (profileSelect) profileSelect.onchange = async event => {
+    profileSelect.disabled = true;
     try {
       await LocalAI.selectProfile(event.target.value);
+      profileSelect.value = LocalAI.profileId;
       renderProfile();
       await refreshStatus();
     } catch (error) {
       event.target.value = LocalAI.profileId;
       statusEl.textContent = error.message;
+    } finally {
+      profileSelect.value = LocalAI.profileId;
+      profileSelect.disabled = LocalAI.isLoadedThisSession() || LocalAI._loading || LocalAI._unloading || LocalAI._selecting;
     }
   };
 
@@ -1468,7 +1474,7 @@ function wireDataBackup() {
         return;
       }
       const approved=BackupPolicy.restore(data);
-      await navigator.locks.request("hq-planning-write",async()=>{const pair=await chrome.storage.local.get("hq_planning_pair_v2");if(pair.hq_planning_pair_v2)throw new Error("Disconnect paired planning before restoring a workspace backup.");await chrome.storage.local.set(approved);});
+      await restoreApprovedWorkspaceBackup(approved);
       Wallpaper.toast("Backup restored — reloading…");
       setTimeout(() => location.reload(), 1000);
     } catch (err) {
@@ -1477,6 +1483,22 @@ function wireDataBackup() {
     }
     e.target.value = "";
   };
+}
+
+async function restoreApprovedWorkspaceBackup(approved) {
+  return navigator.locks.request("hq-planning-write",async()=>{
+    const revisionKey=CalendarRepository.REVISION_KEY;
+    const saved=await chrome.storage.local.get(["hq_planning_pair_v2",revisionKey,CalendarRepository.EVENTS_KEY,CalendarRepository.DETAILS_KEY,CalendarRepository.IDS_KEY]);
+    if(saved.hq_planning_pair_v2)throw new Error("Disconnect paired planning before restoring a workspace backup.");
+    const values={...approved};
+    if([CalendarRepository.EVENTS_KEY,CalendarRepository.DETAILS_KEY,CalendarRepository.IDS_KEY].some(key=>Object.hasOwn(values,key))){
+      BackupPolicy.validateCalendar({...saved,...values});
+      const revision=saved[revisionKey]===undefined?0:saved[revisionKey];
+      if(!Number.isSafeInteger(revision)||revision<0||revision>=Number.MAX_SAFE_INTEGER)throw new Error("Calendar revision is invalid. Restore stopped without changing data.");
+      values[revisionKey]=revision+1;
+    }
+    await chrome.storage.local.set(values);
+  });
 }
 
 // Shows the passphrase modal and attempts decryption, letting the person
