@@ -4,8 +4,8 @@ import fs from "node:fs";
 import vm from "node:vm";
 
 const source = fs.readFileSync(new URL("../js/local-ai.js", import.meta.url), "utf8");
-function instance(create) {
-  const context = vm.createContext({ navigator: { gpu: {}, locks: navigator.locks }, window: { WebLLM: { CreateMLCEngine: create } }, chrome: { storage: { local: { async set() {} } } }, console });
+function instance(create, storage = { async set() {}, async get() { return {}; } }) {
+  const context = vm.createContext({ navigator: { gpu: {}, locks: navigator.locks }, window: { WebLLM: { CreateMLCEngine: create } }, chrome: { storage: { local: storage } }, console });
   vm.runInContext(source, context);
   return vm.runInContext("LocalAI", context);
 }
@@ -85,6 +85,111 @@ test("changing profile while loading is rejected", async () => {
   const load = ai.downloadAndLoad();
   await assert.rejects(ai.selectProfile("math"), /Unload/);
   release(); await load; await ai.unload();
+  await ai.selectProfile("math");
+  assert.equal(ai.profileId, "math");
+});
+
+test("failed profile persistence preserves the selected model and next download target", async () => {
+  const loaded = [];
+  const ai = instance(async id => { loaded.push(id); return engine(); }, { async set() { throw new Error("storage full"); } });
+  const initialModel = ai.MODEL_ID;
+  await assert.rejects(ai.selectProfile("balanced"), /storage full/);
+  assert.equal(ai.profileId, "fast");
+  assert.equal(ai.MODEL_ID, initialModel);
+  assert.equal(ai._selecting, false);
+  await ai.downloadAndLoad();
+  assert.deepEqual(loaded, [initialModel]);
+  await ai.unload();
+});
+
+test("profile persistence blocks concurrent selection, preference restore, load and unload", async () => {
+  let finish;
+  const pending = new Promise(resolve => { finish = resolve; });
+  const writes = [], loaded = [];
+  const ai = instance(async id => { loaded.push(id); return engine(); }, { async set(value) { writes.push(value); await pending; } });
+  const initialModel = ai.MODEL_ID;
+  const selection = ai.selectProfile("balanced");
+  assert.equal(ai.profileId, "fast");
+  assert.equal(ai.MODEL_ID, initialModel);
+  assert.equal(ai._selecting, true);
+  await assert.rejects(ai.selectProfile("math"), /profile operation.*progress/);
+  await assert.rejects(ai.loadPreference(), /profile operation.*progress/);
+  await assert.rejects(ai.downloadAndLoad(), /profile operation.*progress/);
+  await assert.rejects(ai.unload(), /profile operation.*progress/);
+  assert.equal(writes.length, 1);
+  assert.deepEqual(loaded, []);
+  finish();
+  const selected = await selection;
+  assert.equal(ai._selecting, false);
+  assert.equal(ai.profileId, "balanced");
+  assert.equal(ai.MODEL_ID, ai.MODEL_PROFILES.balanced.id);
+  assert.equal(selected.id, ai.MODEL_ID);
+  assert.equal(writes[0][ai.PROFILE_KEY], "balanced");
+  await ai.downloadAndLoad();
+  assert.deepEqual(loaded, [ai.MODEL_PROFILES.balanced.id]);
+  await ai.unload();
+});
+
+test("preference restoration holds the same lifecycle guard until its read completes", async () => {
+  let finish;
+  const pending = new Promise(resolve => { finish = resolve; });
+  const ai = instance(async () => engine(), { async get() { return pending; } });
+  const restore = ai.loadPreference();
+  await assert.rejects(ai.selectProfile("balanced"), /profile operation.*progress/);
+  await assert.rejects(ai.loadPreference(), /profile operation.*progress/);
+  await assert.rejects(ai.downloadAndLoad(), /profile operation.*progress/);
+  await assert.rejects(ai.unload(), /profile operation.*progress/);
+  finish({ [ai.PROFILE_KEY]: "math" });
+  await restore;
+  assert.equal(ai._selecting, false);
+  assert.equal(ai.profileId, "math");
+  assert.equal(ai.MODEL_ID, ai.MODEL_PROFILES.math.id);
+  await ai.downloadAndLoad();
+  assert.equal((await ai.loadPreference()).id, ai.MODEL_PROFILES.math.id);
+  await ai.unload();
+});
+
+test("preference reinitialization preserves active, loading and unloading model identity without storage reads", async () => {
+  let finishLoad, finishUnload, reads = 0;
+  const loadReady = new Promise(resolve => { finishLoad = resolve; });
+  const unloadReady = new Promise(resolve => { finishUnload = resolve; });
+  const model = engine();
+  model.unload = async () => { await unloadReady; };
+  const ai = instance(async () => { await loadReady; return model; }, {
+    async set() {},
+    async get() { reads++; return { hq_local_ai_profile_v1: "balanced" }; },
+  });
+  await ai.selectProfile("math");
+  const expected = ai.MODEL_PROFILES.math.id;
+  const unchanged = async () => {
+    assert.equal((await ai.loadPreference()).id, expected);
+    assert.equal(ai.profileId, "math");
+    assert.equal(ai.MODEL_ID, expected);
+    assert.equal(ai._selecting, false);
+    assert.equal(reads, 0);
+  };
+  const loading = ai.downloadAndLoad();
+  assert.equal(ai._loading, true);
+  await unchanged();
+  finishLoad(); await loading;
+  assert.equal(ai._engine, model);
+  await unchanged();
+  const unloading = ai.unload();
+  assert.equal(ai._unloading, true);
+  await unchanged();
+  assert.equal(ai._engine, model);
+  finishUnload(); await unloading;
+  assert.equal((await ai.loadPreference()).id, ai.MODEL_PROFILES.balanced.id);
+  assert.equal(reads, 1);
+});
+
+test("failed preference restoration releases the guard without changing the model", async () => {
+  const ai = instance(async () => engine(), { async get() { throw new Error("storage unavailable"); }, async set() {} });
+  const initialModel = ai.MODEL_ID;
+  await assert.rejects(ai.loadPreference(), /storage unavailable/);
+  assert.equal(ai._selecting, false);
+  assert.equal(ai.profileId, "fast");
+  assert.equal(ai.MODEL_ID, initialModel);
   await ai.selectProfile("math");
   assert.equal(ai.profileId, "math");
 });

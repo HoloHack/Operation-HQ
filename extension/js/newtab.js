@@ -569,13 +569,18 @@ async function wireLocalAI() {
   }
 
   if (profileSelect) profileSelect.onchange = async event => {
+    profileSelect.disabled = true;
     try {
       await LocalAI.selectProfile(event.target.value);
+      profileSelect.value = LocalAI.profileId;
       renderProfile();
       await refreshStatus();
     } catch (error) {
       event.target.value = LocalAI.profileId;
       statusEl.textContent = error.message;
+    } finally {
+      profileSelect.value = LocalAI.profileId;
+      profileSelect.disabled = LocalAI.isLoadedThisSession() || LocalAI._loading || LocalAI._unloading || LocalAI._selecting;
     }
   };
 

@@ -504,6 +504,43 @@ try{
      if(originalViewport)await page.setViewportSize(originalViewport);
    }
  });
+ await check('Failed model preference save preserves the displayed download target',async()=>{
+   await page.locator('#desk-advanced').click();
+   await page.locator('#settings-tab-integrations').click();
+   const snapshot=()=>page.evaluate(()=>({profileId:LocalAI.profileId,modelId:LocalAI.MODEL_ID,selected:document.querySelector('#local-ai-profile').value,detail:document.querySelector('#local-ai-profile-detail').textContent,download:document.querySelector('#local-ai-load-btn').textContent}));
+   const before=await snapshot();
+   await page.evaluate(()=>{
+     window.__hqPreferenceSet=chrome.storage.local.set;
+     chrome.storage.local.set=async value=>{if(Object.hasOwn(value,LocalAI.PROFILE_KEY))throw Error('Synthetic preference write denied');return window.__hqPreferenceSet.call(chrome.storage.local,value);};
+   });
+   try{
+     await page.locator('#local-ai-profile').selectOption(before.profileId==='math'?'balanced':'math');
+     await page.waitForFunction(()=>document.querySelector('#local-ai-status').textContent.includes('Synthetic preference write denied'));
+     assert.deepEqual(await snapshot(),before,'Failed preference write changed the actual or displayed model');
+     assert.equal(await page.evaluate(()=>LocalAI._engine===null&&!LocalAI._loading),true);
+     return {syntheticStorageFailure:true,actualSettingsHandler:true,modelAndDisplayUnchanged:true,noModelLoaded:true};
+   }finally{
+     await page.evaluate(()=>{chrome.storage.local.set=window.__hqPreferenceSet;delete window.__hqPreferenceSet;});
+     await page.locator('#close-settings').click();
+   }
+ });
+ await check('Cancelling while synthetic cases load prevents later model requests',async()=>{
+   const result=await page.evaluate(async()=>{
+     const oldEngine=LocalAI._engine,oldFetch=window.fetch;
+     let begin,release,calls=0;
+     const started=new Promise(resolve=>{begin=resolve;}),waiting=new Promise(resolve=>{release=resolve;});
+     // Inference contract stub only: no model download or semantic-quality claim.
+     LocalAI._engine={chat:{completions:{async create(){calls++;return {choices:[{message:{content:'[]'}}]};}}},interruptGenerate(){}};
+     window.fetch=async(...args)=>{if(String(args[0]).endsWith('/js/bookmark-evaluation-cases.json')){begin();await waiting;}return oldFetch(...args);};
+     try{
+       const section=document.querySelector('#bookmark-model-evaluation'),run=section.querySelector('button');
+       const operation=run.onclick();await started;LocalAI.cancelActive();release();await operation;
+       return {calls,status:section.querySelector('[role="status"]').textContent,runEnabled:!run.disabled,cancelDisabled:section.querySelectorAll('button')[1].disabled,active:LocalAI._bookmarkEvaluationActive};
+     }finally{release();window.fetch=oldFetch;LocalAI._engine=oldEngine;}
+   });
+   assert.equal(result.calls,0);assert.match(result.status,/Evaluation stopped/);assert.equal(result.runEnabled,true);assert.equal(result.cancelDisabled,true);assert.equal(result.active,false);
+   return {...result,scope:'Native Settings handler and packaged fetch; mocked inference boundary, not model accuracy.'};
+ });
  await check('Focused Maths preview preserves sessions and rejects stale Apply without losing intervening events',async()=>{
    const keys=['hq_schedule_plan_draft_v1','hq_schedule_plan_summary_v1','hq_schedule_plan_undo_v1','hq_calendar_events','hq_calendar_details_v2','hq_calendar_entry_ids_v1','hq_calendar_revision_v1','hq_schedule_profiles','hq_active_schedule_profile','hq_tasks'];
    const saved=await worker.evaluate(keys=>chrome.storage.local.get(keys),keys);

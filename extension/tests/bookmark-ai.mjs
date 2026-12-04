@@ -6,7 +6,35 @@ const source=fs.readFileSync(new URL('../js/local-ai.js',import.meta.url),'utf8'
 function fixture(reply){const ctx=vm.createContext({console});vm.runInContext(source,ctx);const ai=vm.runInContext('LocalAI',ctx),calls=[];ai.run=async request=>{assert(request.input.length<=8500);const items=JSON.parse(request.input);calls.push(items);return JSON.stringify(reply(items));};return {ai,calls};}
 const taxonomy={'School & Academics':['Mathematics','Science'],'Entertainment':['Music']};
 const valid=id=>({id,root:'School & Academics',sub:'Mathematics',confidence:'high',reason:'Math evidence'});
-test('large escaped batches preserve all exact IDs in complete bounded JSON',async()=>{const {ai,calls}=fixture(items=>items.map(item=>valid(item.id)));const items=Array.from({length:8},(_,i)=>({id:String(i),title:'x'.repeat(260),url:'https://example.org/'+i,pageContext:'\u0001'.repeat(1800)}));const result=await ai.classifyBookmarks(items,taxonomy);assert.equal(result.length,8);assert(calls.length>1);assert.deepEqual(calls.flat().map(x=>x.id),items.map(x=>x.id));});
+const escapedItems=()=>Array.from({length:8},(_,i)=>({id:String(i),title:'x'.repeat(260),url:'https://example.org/'+i,pageContext:'\u0001'.repeat(1800)}));
+test('large escaped batches preserve all exact IDs in complete bounded JSON',async()=>{const {ai,calls}=fixture(items=>items.map(item=>valid(item.id)));const items=escapedItems();const result=await ai.classifyBookmarks(items,taxonomy);assert.equal(result.length,8);assert(calls.length>1);assert.deepEqual(calls.flat().map(x=>x.id),items.map(x=>x.id));});
+test('cancellation from the first bounded-request trace stops the whole classification',async()=>{
+  const {ai,calls}=fixture(items=>items.map(item=>valid(item.id)));let traces=0;
+  await assert.rejects(ai.classifyBookmarks(escapedItems(),taxonomy,{onTrace:trace=>{traces++;assert.equal(trace.validation,'decoded-array');assert(trace.acceptedItems>0);ai.cancelActive();}}),/Generation cancelled/);
+  assert.equal(calls.length,1);assert.equal(traces,1);
+});
+test('model lifecycle changes between bounded requests stop without partial suggestions',async t=>{
+  for(const [name,change] of [
+    ['engine',ai=>{ai._engine={};}],
+    ['model',ai=>{ai.MODEL_ID='another-model';}],
+    ['profile',ai=>{ai.profileId='balanced';}],
+    ['unloading',ai=>{ai._unloading=true;}],
+  ])await t.test(name,async()=>{
+    const {ai,calls}=fixture(items=>items.map(item=>valid(item.id)));let traces=0;
+    await assert.rejects(ai.classifyBookmarks(escapedItems(),taxonomy,{onTrace:()=>{traces++;change(ai);}}),/Generation cancelled/);
+    assert.equal(calls.length,1);assert.equal(traces,1);
+  });
+});
+test('cancellation while a request resolves rejects before tracing or later requests',async()=>{
+  const {ai,calls}=fixture(items=>{ai.cancelActive();return items.map(item=>valid(item.id));});let traces=0;
+  await assert.rejects(ai.classifyBookmarks(escapedItems(),taxonomy,{onTrace:()=>{traces++;}}),/Generation cancelled/);
+  assert.equal(calls.length,1);assert.equal(traces,0);
+});
+test('cancellation in the final trace still rejects instead of returning accepted suggestions',async()=>{
+  const {ai,calls}=fixture(items=>items.map(item=>valid(item.id)));
+  await assert.rejects(ai.classifyBookmarks([{id:'one'}],taxonomy,{onTrace:()=>ai.cancelActive()}),/Generation cancelled/);
+  assert.equal(calls.length,1);
+});
 test('duplicate IDs are rejected, not last-wins; foreign IDs cannot escape batch',async()=>{const {ai}=fixture(()=>[valid('one'),{...valid('one'),root:'Entertainment',sub:'Music'},valid('foreign'),valid('two')]);const result=await ai.classifyBookmarks([{id:'one'},{id:'two'}],taxonomy);assert.deepEqual(Array.from(result,x=>x.id),['two']);});
 test('invalid roots, subfolders, confidence and reasons remain unresolved',async()=>{for(const bad of [{root:'Invented'},{sub:'Invented'},{confidence:'certain'},{reason:{}},{reason:''},{root:'toString'},{sub:[]}]){const {ai}=fixture(()=>[{...valid('one'),...bad}]);assert.equal((await ai.classifyBookmarks([{id:'one'}],taxonomy)).length,0,JSON.stringify(bad));}});
 test('valid root-only suggestions and bounded reasons retain only expected fields',async()=>{const {ai}=fixture(()=>[{...valid('one'),sub:null,reason:'x'.repeat(1000),action:'delete'}]);const [result]=await ai.classifyBookmarks([{id:'one'}],taxonomy);assert.equal(result.sub,'');assert.equal(result.reason.length,300);assert.equal(result.action,undefined);});

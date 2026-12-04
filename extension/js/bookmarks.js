@@ -556,13 +556,21 @@ const Bookmarks = {
       if (stillUncertain.length && typeof LocalAI !== "undefined" && LocalAI.isLoadedThisSession()) {
         this.log(`Using the loaded on-device model on ${stillUncertain.length} still-ambiguous page${stillUncertain.length === 1 ? "" : "s"}…`);
         const taxonomy = Object.fromEntries(Classifier.ROOTS.map(root => [root, Classifier.MANAGED_SUBFOLDERS[root] || []]));
+        const engine=LocalAI._engine,model=LocalAI.MODEL_ID,profile=LocalAI.profileId,epoch=LocalAI._cancelEpoch;
+        const stopped=()=>LocalAI._unloading||LocalAI._engine!==engine||LocalAI.MODEL_ID!==model||LocalAI.profileId!==profile||LocalAI._cancelEpoch!==epoch;
+        const check=()=>{if(stopped())throw new Error("Generation cancelled.");};
         const remaining = [];
         for (let start = 0; start < stillUncertain.length; start += 6) {
           const batch = stillUncertain.slice(start, start + 6);
+          let index=0;
           try {
+            check();
             const decisions = await LocalAI.classifyBookmarks(batch.map(item => ({ id:item.bm.id, title:item.bm.title, url:item.bm.url, pageContext:item.context })), taxonomy);
+            check();
             const byId = new Map(decisions.map(decision => [String(decision.id), decision]));
-            for (const item of batch) {
+            for (;index<batch.length;index++) {
+              check();
+              const item=batch[index];
               const decision = byId.get(String(item.bm.id));
               const path = Classifier.normalizePath([decision?.root, decision?.sub].filter(Boolean), { allowOperational:false });
               const confidence = String(decision?.confidence || "low").toLowerCase();
@@ -570,6 +578,7 @@ const Bookmarks = {
               // destination stays a suggestion until the user confirms it.
               if (path && confidence === "high" && Classifier.classify({ ...item.bm, title: `${item.bm.title} ${item.context || ""}` }, learnedMap, legitFolders).path?.join("\n") === path.join("\n")) {
                 const targetParent = await this.getOrCreateFolderPath(path, barId);
+                check();
                 await this.moveAndRecord(item.bm, targetParent, path, barId, moves);
                 locallyClassified += 1;
                 resolvedIds.push(item.bm.id);
@@ -578,7 +587,8 @@ const Bookmarks = {
               }
             }
           } catch (error) {
-            batch.forEach(item => remaining.push({ ...item, reasons:[...(item.reasons || []), `local model stopped: ${String(error.message || error).slice(0,120)}`] }));
+            batch.slice(index).forEach(item => remaining.push({ ...item, reasons:[...(item.reasons || []), `local model stopped: ${String(error.message || error).slice(0,120)}`] }));
+            if(stopped()){remaining.push(...stillUncertain.slice(start+batch.length));break;}
           }
         }
         stillUncertain = remaining;

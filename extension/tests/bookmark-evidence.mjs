@@ -135,3 +135,84 @@ test('persisted decisions require matching live Chrome records and retain unrela
   assert.deepEqual(f.data[f.book.DECISIONS_KEY].map(item=>item.bm.id),['stable']);
   assert.match(f.data[f.book.DECISIONS_KEY][0].resourceIdentity,/^sha256-v1:[a-f0-9]{64}$/);
 });
+
+function modelEvidenceFixture(count=13) {
+  const f=fixture(),nodes=Array.from({length:count},(_,i)=>({id:String(i),title:'Opaque saved page',parentId:'1',url:`https://example.org/resource/${i}`}));
+  const path=['School & Academics','Mathematics'];
+  const calls={inference:0,folders:[],moves:[],commits:[],pending:[],resolved:[]};
+  const ai={_engine:{},MODEL_ID:'synthetic-engine',profileId:'fast',_cancelEpoch:0,_unloading:false,isLoadedThisSession:()=>true};
+  ai.classifyBookmarks=async batch=>{calls.inference++;return batch.map(item=>({id:item.id,root:path[0],sub:path[1],confidence:'high',reason:'Synthetic test decision'}));};
+  f.ctx.LocalAI=ai;
+  vm.runInContext('Classifier.classify=()=>({path:["School & Academics","Mathematics"],confidence:"low"})',f.ctx);
+  Object.assign(f.book,{
+    getAllBookmarks:async()=>({barId:'1',nodes}),collectEvidenceCandidates:async()=>nodes,
+    fetchPageContext:async()=>'',getLearnedMap:async()=>({}),scanLegitFolders:async()=>[],
+    getOrCreateFolderPath:async()=>{calls.folders.push('destination');return 'destination';},
+    moveAndRecord:async(bm,_target,_path,_bar,moves)=>{calls.moves.push(bm.id);moves.push({id:bm.id});},
+    releaseLegacyHoldingBookmarks:async()=>0,commitTransaction:async(_type,moves)=>calls.commits.push(Array.from(moves,move=>move.id)),
+    mergeDecisions:async(pending,resolved)=>{calls.pending=pending;calls.resolved=resolved;},
+    cleanupManagedEmptyFolders:async()=>0,cleanupLegacyHoldingFolders:async()=>0,
+    recordAudit:async()=>{},refreshInboxCount:async()=>{},clearLog:()=>{},log:()=>{},setProgress:()=>{},
+  });
+  return {...f,ai,calls,nodes};
+}
+
+test('Deep Review model cancellation and lifecycle changes stop all later batches without dropping pending resources',async()=>{
+  for(const mode of ['cancel-reject','cancel-return','engine','model','profile','unloading']){
+    const f=modelEvidenceFixture();
+    f.ai.classifyBookmarks=async batch=>{
+      f.calls.inference++;
+      if(mode.startsWith('cancel'))f.ai._cancelEpoch++;
+      if(mode==='engine')f.ai._engine={};
+      if(mode==='model')f.ai.MODEL_ID='replacement';
+      if(mode==='profile')f.ai.profileId='replacement';
+      if(mode==='unloading')f.ai._unloading=true;
+      if(mode==='cancel-reject')throw Error('Generation cancelled.');
+      return batch.map(item=>({id:item.id,root:'School & Academics',sub:'Mathematics',confidence:'high',reason:'Late synthetic decision'}));
+    };
+    const result=await f.book.runEvidencePass();
+    assert.equal(f.calls.inference,1,mode);assert.equal(f.calls.folders.length,0,mode);assert.equal(f.calls.moves.length,0,mode);
+    assert.deepEqual(Array.from(f.calls.pending,item=>item.bm.id),f.nodes.map(item=>item.id),mode);
+    assert.equal(result.uncertain,13,mode);assert.deepEqual(f.calls.commits,[[]],mode);
+  }
+});
+
+test('Deep Review checks cancellation after destination creation before moving a model-reviewed resource',async()=>{
+  const f=modelEvidenceFixture();
+  f.book.getOrCreateFolderPath=async()=>{f.calls.folders.push('destination');f.ai._cancelEpoch++;return 'destination';};
+  await f.book.runEvidencePass();
+  assert.equal(f.calls.inference,1);assert.equal(f.calls.folders.length,1);assert.equal(f.calls.moves.length,0);
+  assert.deepEqual(Array.from(f.calls.pending,item=>item.bm.id),f.nodes.map(item=>item.id));
+});
+
+test('Deep Review cancellation preserves completed model moves in the transaction and queues each untouched resource once',async()=>{
+  const f=modelEvidenceFixture();
+  f.book.moveAndRecord=async(bm,_target,_path,_bar,moves)=>{f.calls.moves.push(bm.id);moves.push({id:bm.id});f.ai._cancelEpoch++;};
+  const result=await f.book.runEvidencePass();
+  assert.equal(f.calls.inference,1);assert.deepEqual(f.calls.moves,['0']);
+  assert.deepEqual(Array.from(f.calls.resolved),['0']);assert.deepEqual(f.calls.commits,[['0']]);
+  assert.deepEqual(Array.from(f.calls.pending,item=>item.bm.id),f.nodes.slice(1).map(item=>item.id));
+  assert.equal(result.moved,1);assert.equal(result.uncertain,12);
+});
+
+test('Deep Review model cancellation retains earlier deterministic moves and their transaction',async()=>{
+  const f=modelEvidenceFixture(14);
+  f.book.fetchPageContext=async url=>url.endsWith('/0')?'Deterministic evidence':'';
+  vm.runInContext('Classifier.classify=item=>({path:["School & Academics","Mathematics"],confidence:item.id==="0"?"high":"low"})',f.ctx);
+  f.ai.classifyBookmarks=async()=>{f.calls.inference++;f.ai._cancelEpoch++;throw Error('Generation cancelled.');};
+  const result=await f.book.runEvidencePass();
+  assert.equal(f.calls.inference,1);assert.deepEqual(f.calls.moves,['0']);
+  assert.deepEqual(f.calls.commits,[['0']]);assert.deepEqual(Array.from(f.calls.resolved),['0']);
+  assert.deepEqual(Array.from(f.calls.pending,item=>item.bm.id),f.nodes.slice(1).map(item=>item.id));
+  assert.equal(result.moved,1);assert.equal(result.uncertain,13);
+});
+
+test('Deep Review partial-batch failure does not requeue completed model moves and later batches still run',async()=>{
+  const f=modelEvidenceFixture();
+  f.book.getOrCreateFolderPath=async()=>{f.calls.folders.push('destination');if(f.calls.folders.length===2)throw Error('Destination unavailable');return 'destination';};
+  const result=await f.book.runEvidencePass();
+  assert.equal(f.calls.inference,3);
+  assert.deepEqual(f.calls.moves,['0','6','7','8','9','10','11','12']);
+  assert.deepEqual(Array.from(f.calls.pending,item=>item.bm.id),['1','2','3','4','5']);
+  assert.deepEqual(f.calls.commits,[f.calls.moves]);assert.equal(result.moved,8);assert.equal(result.uncertain,5);
+});

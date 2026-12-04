@@ -121,6 +121,49 @@ test('UI cancellation unlocks the selector and prevents later model requests',as
   assert.equal(f.calls.length,1);assert.equal(ui.select.disabled,false);assert.equal(ui.run.disabled,false);assert.equal(ui.cancel.disabled,true);assert.match(ui.status.textContent,/interrupted model attempt/);
 });
 
+test('UI lifecycle changes during packaged fetch stop before any inference',async t=>{
+  for(const [name,change] of [
+    ['external cancellation',f=>f.ai.cancelActive()],
+    ['replacement engine',f=>{f.ai._engine={};}],
+    ['model switch',f=>{f.ai.MODEL_ID='replacement';}],
+    ['profile switch',f=>{f.ai.profileId='balanced';}],
+    ['unload initiation',f=>{f.ai._unloading=true;}],
+    ['evaluation cancel button',(_f,ui)=>ui.cancel.onclick()],
+  ])await t.test(name,async()=>{
+    const f=fixture(()=> '[]');let release,fetches=0;
+    const pending=new Promise(resolve=>{release=resolve;});
+    const ui=evaluationUI(f,async()=>{fetches++;await pending;return {ok:true,json:async()=>packaged};});
+    ui.select.value='resource-disjoint';const run=ui.run.onclick();
+    assert.equal(fetches,1);change(f,ui);release();await run;
+    assert.equal(fetches,1);assert.equal(f.calls.length,0);assert.equal(ui.report.textContent,'');
+    assert.equal(ui.run.disabled,false);assert.equal(ui.select.disabled,false);assert.equal(ui.cancel.disabled,true);assert.equal(f.ai._bookmarkEvaluationActive,false);
+    assert.match(ui.status.textContent,/Evaluation stopped: Generation cancelled/);
+  });
+});
+
+test('UI cancellation while packaged JSON resolves also stops before inference',async()=>{
+  const f=fixture(()=> '[]');let release,parsing;
+  const pending=new Promise(resolve=>{release=resolve;}),started=new Promise(resolve=>{parsing=resolve;});
+  const ui=evaluationUI(f,async()=>({ok:true,json:async()=>{parsing();await pending;return packaged;}}));
+  const run=ui.run.onclick();await started;f.ai.cancelActive();release();await run;
+  assert.equal(f.calls.length,0);assert.equal(ui.run.disabled,false);assert.equal(ui.select.disabled,false);assert.equal(ui.cancel.disabled,true);
+  assert.match(ui.status.textContent,/Evaluation stopped: Generation cancelled/);
+});
+
+test('stale UI evaluation never cancels an unrelated request started during its fetch',async()=>{
+  let finishRequest,releaseFetch,interrupts=0;
+  const response=new Promise(resolve=>{finishRequest=resolve;}),pending=new Promise(resolve=>{releaseFetch=resolve;});
+  const f=fixture(()=>response);f.ai._engine.interruptGenerate=()=>{interrupts++;};
+  const ui=evaluationUI(f,async()=>{await pending;return {ok:true,json:async()=>packaged};});
+  const evaluation=ui.run.onclick();f.ai.cancelActive();
+  const unrelated=f.ai.run({system:'Unrelated request',input:'[]'}),generation=f.ai._generation;
+  releaseFetch();await evaluation;
+  assert.equal(f.calls.length,1);assert.deepEqual(f.calls[0].records,[]);assert.equal(interrupts,1);
+  assert.equal(f.ai._generation,generation);assert.equal(f.ai.isRunning(),true);
+  assert.match(ui.status.textContent,/Evaluation stopped: Generation cancelled/);
+  finishRequest('[]');assert.equal(await unrelated,'[]');
+});
+
 test('evidence baseline receives the same four metadata topics as the model without exposing labels',async()=>{
   const cohort=JSON.parse(fs.readFileSync(new URL('../js/bookmark-evaluation-holdout.json',import.meta.url),'utf8'));
   const cases=cohort.cases.filter(item=>item.pageContext),calls=[];assert.equal(cases.length,4);
