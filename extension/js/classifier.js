@@ -363,15 +363,27 @@ const Classifier = {
     try {
       const url=new URL(bookmark.url),domain=url.hostname.toLowerCase().replace(/^www\./,''),segments=url.pathname.split('/').filter(Boolean);
       const plainVideoOrigin=['https:','http:'].includes(url.protocol)&&!url.username&&!url.password&&!url.port;
-      if(plainVideoOrigin&&['youtube.com','m.youtube.com'].includes(domain)&&url.pathname==='/watch'&&url.searchParams.getAll('v').length===1&&/^[A-Za-z0-9_-]{1,200}$/.test(url.searchParams.get('v')||''))return `youtube.com/watch?v=${url.searchParams.get('v')}`;
-      if(plainVideoOrigin&&domain==='youtu.be'&&segments.length===1&&/^[A-Za-z0-9_-]{1,200}$/.test(segments[0]))return `${domain}/${segments[0]}`;
+      const watch=plainVideoOrigin&&['youtube.com','m.youtube.com'].includes(domain)&&url.pathname==='/watch'&&url.searchParams.getAll('v').length===1&&/^[A-Za-z0-9_-]{1,200}$/.test(url.searchParams.get('v')||'');
+      const short=plainVideoOrigin&&domain==='youtu.be'&&segments.length===1&&/^[A-Za-z0-9_-]{1,200}$/.test(segments[0]);
+      const videoResource=watch||short||(plainVideoOrigin&&['youtube.com','m.youtube.com'].includes(domain)&&segments.length===2&&['shorts','embed','live'].includes(segments[0])&&/^[A-Za-z0-9_-]{1,200}$/.test(segments[1]));
+      // The old compact keys represent a whole video only. Query qualifiers
+      // and fragments may select a chapter, playlist or clip; do not let a
+      // collapsed historical correction silently authorize those resources.
+      const wholeVideo=!url.hash&&[...url.searchParams.keys()].every(key=>(watch&&key==='v')||/^utm_/i.test(key)||['fbclid','gclid'].includes(key));
+      if(watch&&wholeVideo)return `youtube.com/watch?v=${url.searchParams.get('v')}`;
+      if(short&&wholeVideo)return `${domain}/${segments[0]}`;
       if(['docs.google.com','sheets.google.com','drive.google.com'].includes(domain)){
         const d=segments.indexOf('d');if(d>=0&&segments[d+1])return `${domain}/${segments.slice(0,d+2).join('/')}`;
         if(domain==='drive.google.com'&&url.searchParams.get('id'))return `drive.google.com/file/d/${url.searchParams.get('id')}`;
       }
       url.hostname=domain;url.username='';url.password='';
       for(const key of [...url.searchParams.keys()])if(/^utm_/i.test(key)||['fbclid','gclid'].includes(key))url.searchParams.delete(key);
-      if(!/^#!?\//.test(url.hash))url.hash='';
+      if(videoResource)url.searchParams.sort();
+      else if(!/^#!?\//.test(url.hash))url.hash='';
+      // A new namespace prevents credential-stripped generic URLs from
+      // inheriting these newly scoped primary-video corrections. Existing
+      // whole-video and shorts/embed/live keys are deliberately not migrated.
+      if(watch||short)return 'video-page-v1:'+url.href;
       return 'page:'+url.href;
     }catch{return 'invalid:'+String(bookmark.url||'');}
   },

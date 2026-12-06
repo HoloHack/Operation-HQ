@@ -148,6 +148,35 @@ try{
    const after=await page.evaluate(async()=> (await chrome.storage.local.get('hq_notes_document_v2')).hq_notes_document_v2.plain);
    assert.equal(after,before);assert.equal((after.match(/Chapter five/g)||[]).length,1);return {plain:after};
  });
+ await check('Native video corrections isolate whole-video and timed resources through sort and Undo',async()=>{
+   await page.evaluate(()=>HQPanels.close());await page.evaluate(()=>HQPanels.open('bookmarks-flyout'));
+   const result=await page.evaluate(async()=>{
+     await chrome.storage.local.set({hq_realtime_sort_enabled:false});
+     const saved=await chrome.storage.local.get('hq_learned_domains');
+     const tree=await chrome.bookmarks.getTree(),bar=tree[0].children.find(n=>n.id==='1')||tree[0].children[0];
+     const folder=await chrome.bookmarks.create({parentId:bar.id,title:'HQ TEST Resource Scope'});
+     const whole=await chrome.bookmarks.create({parentId:folder.id,title:'Saved resource',url:'https://youtube.com/watch?v=hq_scope_video'});
+     const timed=await chrome.bookmarks.create({parentId:folder.id,title:'Saved resource',url:'https://youtube.com/watch?v=hq_scope_video&t=20'});
+     const run=async()=>{for(let i=0;i<40;i++){const receipt=await Bookmarks.runExclusive('Native resource scope',()=>Bookmarks.applySort(folder.id));if(!receipt?.blocked){if(receipt?.error)throw Error('Scope sort failed');return;}await new Promise(r=>setTimeout(r,50));}throw Error('Scope sort remained blocked');};
+     try{
+       await chrome.storage.local.set({hq_learned_domains:{[Classifier.fingerprint(whole)]:['School & Academics','Mathematics']}});
+       await run();
+       const firstWhole=(await chrome.bookmarks.get(whole.id))[0],firstTimed=(await chrome.bookmarks.get(timed.id))[0];
+       const wholePath=await Bookmarks.folderPath(firstWhole.parentId,bar.id);
+       const qualifiedHeld=firstTimed.parentId===folder.id;
+       await Bookmarks.undo();
+       const firstUndo=(await chrome.bookmarks.get(whole.id))[0].parentId===folder.id;
+       await chrome.storage.local.set({hq_learned_domains:{[Classifier.fingerprint(timed)]:['Entertainment','Music']}});
+       await run();
+       const secondWhole=(await chrome.bookmarks.get(whole.id))[0],secondTimed=(await chrome.bookmarks.get(timed.id))[0];
+       const timedPath=await Bookmarks.folderPath(secondTimed.parentId,bar.id),wholeHeld=secondWhole.parentId===folder.id;
+       await Bookmarks.undo();
+       const exactUndo=(await chrome.bookmarks.get(timed.id))[0].parentId===folder.id;
+       return {wholePath,qualifiedHeld,firstUndo,timedPath,wholeHeld,exactUndo};
+     }finally{await chrome.bookmarks.removeTree(folder.id);if(Object.hasOwn(saved,'hq_learned_domains'))await chrome.storage.local.set(saved);else await chrome.storage.local.remove('hq_learned_domains');}
+   });
+   assert.deepEqual(result,{wholePath:['School & Academics','Mathematics'],qualifiedHeld:true,firstUndo:true,timedPath:['Entertainment','Music'],wholeHeld:true,exactUndo:true});return result;
+ });
  await check('Native bookmark move, managed cleanup and exact undo preserve user folders',async()=>{
    await page.evaluate(()=>HQPanels.close());await page.evaluate(()=>HQPanels.open('bookmarks-flyout'));
    const receipt=await page.evaluate(async()=>{

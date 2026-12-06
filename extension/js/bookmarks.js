@@ -539,7 +539,9 @@ const Bookmarks = {
         for (let index = 0; index < batch.length; index += 1) {
           const bm = batch[index];
           const context = contexts[index];
-          const result = context ? Classifier.classify({ ...bm, title: `${bm.title} ${context}` }, learnedMap, legitFolders) : { source: "needs-content", confidence:"needs-evidence", reasons: ["page could not be read"], candidates:[] };
+          // Missing page metadata does not erase exact owner corrections or
+          // evidence already present in the saved title/URL.
+          const result = Classifier.classify(context ? { ...bm, title: `${bm.title} ${context}` } : bm, learnedMap, legitFolders);
           const path = Classifier.normalizePath(result.path, { allowOperational:false });
           if (path && result.confidence === "high") {
             const targetParent = await this.getOrCreateFolderPath(path, barId);

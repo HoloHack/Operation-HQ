@@ -161,6 +161,24 @@ function modelEvidenceFixture(count=13) {
   return {...f,ai,calls,nodes,actualClassify};
 }
 
+test('unreadable pages retain exact and video-alias owner authority before a disagreeing model',async()=>{
+  for(const mode of ['exact','alias','legacy-document','title']){
+    const f=modelEvidenceFixture(1),classifier=vm.runInContext('Classifier',f.ctx);
+    classifier.classify=f.actualClassify;
+    const item=f.nodes[0];
+    item.title=mode==='title'?'Calculus algebra mathematics homework':'Saved resource';
+    item.url=mode==='legacy-document'?'https://docs.google.com/document/d/frozen-doc/edit':mode==='alias'?'https://youtube.com/shorts/frozenVideo':'https://youtube.com/watch?v=frozenVideo';
+    const source=mode==='alias'?{url:'https://youtube.com/watch?v=frozenVideo'}:item;
+    const key=mode==='legacy-document'?'docs.google.com/document/d/frozen-doc':classifier.fingerprint(source);
+    f.book.getLearnedMap=async()=>mode==='title'?{}:{[key]:['School & Academics','Mathematics']};
+    f.ai.classifyBookmarks=async()=>{f.calls.inference++;throw Error('Owner or existing strong evidence must resolve before model inference');};
+    const result=await f.book.runEvidencePass();
+    assert.equal(f.calls.inference,0,mode);assert.equal(result.moved,1,mode);
+    assert.deepEqual(Array.from(f.calls.resolved),['0'],mode);assert.equal(f.calls.pending.length,0,mode);
+    assert.deepEqual(f.calls.commits,[['0']],mode);
+  }
+});
+
 test('high model confidence cannot promote matching low or medium deterministic evidence',async()=>{
   for(const confidence of ['low','medium']){
     const f=modelEvidenceFixture(1);
