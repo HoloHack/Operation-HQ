@@ -102,6 +102,50 @@ test("failed profile persistence preserves the selected model and next download 
   await ai.unload();
 });
 
+test("invalid saved profiles fall back to fast without writes or downloads", async () => {
+  const invalid = ["constructor", "toString", "__proto__", "hasOwnProperty", "unknown", "", null, undefined, 0, true, [], ["math"], {}];
+  for (const profileId of invalid) {
+    let writes = 0, downloads = 0;
+    const ai = instance(async () => { downloads++; return engine(); }, {
+      async get() { return { hq_local_ai_profile_v1: profileId }; },
+      async set() { writes++; },
+    });
+    const restored = await ai.loadPreference();
+    assert.equal(ai.profileId, "fast");
+    assert.equal(ai.MODEL_ID, ai.MODEL_PROFILES.fast.id);
+    assert.equal(restored, ai.MODEL_PROFILES.fast);
+    assert.equal(ai._selecting, false);
+    assert.equal(writes, 0);
+    assert.equal(downloads, 0);
+  }
+});
+
+test("profile lookup rejects inherited and coerced keys", () => {
+  const ai = instance(async () => engine());
+  for (const profileId of ["constructor", "toString", "__proto__", ["math"], {}]) {
+    ai.profileId = profileId;
+    assert.equal(ai.profile(), ai.MODEL_PROFILES.fast);
+  }
+});
+
+test("invalid profile selection rejects without writes, downloads or identity changes", async () => {
+  let writes = 0, downloads = 0;
+  const ai = instance(async () => { downloads++; return engine(); }, {
+    async set() { writes++; },
+  });
+  await ai.selectProfile("math");
+  writes = 0;
+  const initialModel = ai.MODEL_ID;
+  for (const profileId of ["constructor", "toString", "__proto__", "hasOwnProperty", "unknown", "", null, undefined, 0, true, [], ["fast"], {}]) {
+    await assert.rejects(ai.selectProfile(profileId), /Unknown local model profile/);
+    assert.equal(ai.profileId, "math");
+    assert.equal(ai.MODEL_ID, initialModel);
+    assert.equal(ai._selecting, false);
+    assert.equal(writes, 0);
+    assert.equal(downloads, 0);
+  }
+});
+
 test("profile persistence blocks concurrent selection, preference restore, load and unload", async () => {
   let finish;
   const pending = new Promise(resolve => { finish = resolve; });

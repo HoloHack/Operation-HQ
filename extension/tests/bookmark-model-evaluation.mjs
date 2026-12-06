@@ -14,6 +14,17 @@ function fixture(reply){
   return {ctx,ai,classifier,evaluation,calls};
 }
 const valid=id=>({id,root:'School & Academics',sub:'Mathematics',confidence:'high',reason:'Synthetic stub result, not measured model quality'});
+test('high self-rated model agreement cannot promote medium or low rule suggestions in the policy report',async()=>{
+  for(const confidence of ['medium','low']){
+    const f=fixture(records=>JSON.stringify(records.map(item=>valid(item.id))));
+    f.classifier.classify=()=>({path:['School & Academics','Mathematics'],confidence,source:'unverified-placement'});
+    const report=await f.evaluation.evaluate({...f,fixture:{cases:[{id:'opaque',title:'Opaque lesson',url:'https://example.org/opaque',expected:['School & Academics','Mathematics']}]}});
+    assert.equal(report.modelSuggestions.metrics.accepted,1);
+    assert.equal(report.unchangedAutomaticPolicy.metrics.accepted,0);
+    assert.equal(report.unchangedAutomaticPolicy.cases[0].prediction,null);
+    assert.match(report.unchangedAutomaticPolicy.scope,/cannot promote low\/medium/);
+  }
+});
 test('requires already-loaded model and performs no model load',async()=>{
   const f=fixture(()=> '[]');f.ai._engine=null;f.ai.downloadAndLoad=()=>{throw Error('Must not load');};
   await assert.rejects(f.evaluation.evaluate({...f,fixture:packaged}),/explicitly first/);assert.equal(f.calls.length,0);

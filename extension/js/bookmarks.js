@@ -576,14 +576,16 @@ const Bookmarks = {
               const confidence = String(decision?.confidence || "low").toLowerCase();
               // Model confidence is not independent evidence. A model-only
               // destination stays a suggestion until the user confirms it.
-              if (path && confidence === "high" && Classifier.classify({ ...item.bm, title: `${item.bm.title} ${item.context || ""}` }, learnedMap, legitFolders).path?.join("\n") === path.join("\n")) {
+              const corroboration = Classifier.classify({ ...item.bm, title: `${item.bm.title} ${item.context || ""}` }, learnedMap, legitFolders);
+              const corroboratedPath = Classifier.normalizePath(corroboration.path, { allowOperational:false });
+              if (path && confidence === "high" && corroboration.confidence === "high" && corroboratedPath?.join("\n") === path.join("\n")) {
                 const targetParent = await this.getOrCreateFolderPath(path, barId);
                 check();
                 await this.moveAndRecord(item.bm, targetParent, path, barId, moves);
                 locallyClassified += 1;
                 resolvedIds.push(item.bm.id);
               } else {
-                remaining.push({ ...item, suggestedPath:path || item.suggestedPath, candidates:path ? [{ path, score:confidence === "medium" ? 5 : 2, reasons:[decision?.reason || "on-device suggestion"] }, ...(item.candidates || [])] : item.candidates, reasons:[decision?.reason || item.reasons?.[0] || "topic remains ambiguous", confidence === "medium" ? "on-device suggestion needs confirmation" : "low model confidence"] });
+                remaining.push({ ...item, suggestedPath:path || item.suggestedPath, candidates:path ? [{ path, score:confidence === "medium" ? 5 : 2, reasons:[decision?.reason || "on-device suggestion"] }, ...(item.candidates || [])] : item.candidates, reasons:[decision?.reason || item.reasons?.[0] || "topic remains ambiguous", ["high", "medium"].includes(confidence) ? "on-device suggestion needs confirmation" : "low model confidence"] });
               }
             }
           } catch (error) {

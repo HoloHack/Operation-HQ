@@ -138,12 +138,16 @@ test('persisted decisions require matching live Chrome records and retain unrela
 
 function modelEvidenceFixture(count=13) {
   const f=fixture(),nodes=Array.from({length:count},(_,i)=>({id:String(i),title:'Opaque saved page',parentId:'1',url:`https://example.org/resource/${i}`}));
+  const actualClassify=vm.runInContext('Classifier.classify',f.ctx);
   const path=['School & Academics','Mathematics'];
   const calls={inference:0,folders:[],moves:[],commits:[],pending:[],resolved:[]};
   const ai={_engine:{},MODEL_ID:'synthetic-engine',profileId:'fast',_cancelEpoch:0,_unloading:false,isLoadedThisSession:()=>true};
   ai.classifyBookmarks=async batch=>{calls.inference++;return batch.map(item=>({id:item.id,root:path[0],sub:path[1],confidence:'high',reason:'Synthetic test decision'}));};
   f.ctx.LocalAI=ai;
-  vm.runInContext('Classifier.classify=()=>({path:["School & Academics","Mathematics"],confidence:"low"})',f.ctx);
+  // Artificially introduce strong deterministic evidence after inference so
+  // lifecycle tests can reach the guarded move branch. This is not a model
+  // accuracy claim; unchanged weak evidence must remain suggestion-only.
+  vm.runInContext('Classifier',f.ctx).classify=()=>({path,confidence:calls.inference?'high':'low'});
   Object.assign(f.book,{
     getAllBookmarks:async()=>({barId:'1',nodes}),collectEvidenceCandidates:async()=>nodes,
     fetchPageContext:async()=>'',getLearnedMap:async()=>({}),scanLegitFolders:async()=>[],
@@ -154,8 +158,34 @@ function modelEvidenceFixture(count=13) {
     cleanupManagedEmptyFolders:async()=>0,cleanupLegacyHoldingFolders:async()=>0,
     recordAudit:async()=>{},refreshInboxCount:async()=>{},clearLog:()=>{},log:()=>{},setProgress:()=>{},
   });
-  return {...f,ai,calls,nodes};
+  return {...f,ai,calls,nodes,actualClassify};
 }
+
+test('high model confidence cannot promote matching low or medium deterministic evidence',async()=>{
+  for(const confidence of ['low','medium']){
+    const f=modelEvidenceFixture(1);
+    vm.runInContext('Classifier',f.ctx).classify=()=>({path:['School & Academics','Mathematics'],confidence});
+    const result=await f.book.runEvidencePass();
+    assert.equal(f.calls.inference,1,confidence);
+    assert.equal(f.calls.folders.length,0,confidence);assert.equal(f.calls.moves.length,0,confidence);
+    assert.equal(result.uncertain,1,confidence);assert.deepEqual(Array.from(f.calls.resolved),[],confidence);
+    assert.deepEqual(Array.from(f.calls.pending[0].suggestedPath),['School & Academics','Mathematics'],confidence);
+    assert.equal(f.calls.pending[0].bm.id,'0',confidence);
+    assert.equal(f.calls.pending[0].reasons.at(-1),'on-device suggestion needs confirmation',confidence);
+  }
+});
+
+test('real unverified-placement evidence stays pending when a model repeats its destination',async()=>{
+  const f=modelEvidenceFixture(1);
+  // Restore the actual deterministic classifier rather than its lifecycle stub.
+  vm.runInContext('Classifier',f.ctx).classify=f.actualClassify;
+  Object.assign(f.nodes[0],{title:'Saved resource',url:'https://youtube.com/watch?v=opaque123',sourcePath:['School & Academics','Mathematics']});
+  const deterministic=vm.runInContext('Classifier',f.ctx).classify(f.nodes[0],{},[]);
+  assert.equal(deterministic.confidence,'medium');assert.equal(deterministic.source,'unverified-placement');
+  const result=await f.book.runEvidencePass();
+  assert.equal(f.calls.inference,1);assert.equal(f.calls.folders.length,0);assert.equal(f.calls.moves.length,0);
+  assert.equal(result.uncertain,1);assert.deepEqual(Array.from(f.calls.pending[0].suggestedPath),['School & Academics','Mathematics']);
+});
 
 test('Deep Review model cancellation and lifecycle changes stop all later batches without dropping pending resources',async()=>{
   for(const mode of ['cancel-reject','cancel-return','engine','model','profile','unloading']){

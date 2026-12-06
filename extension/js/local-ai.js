@@ -50,8 +50,12 @@ const LocalAI = {
     return typeof navigator !== "undefined" && !!navigator.gpu;
   },
 
+  _isProfileId(profileId) {
+    return typeof profileId === "string" && Object.prototype.hasOwnProperty.call(this.MODEL_PROFILES, profileId);
+  },
+
   profile() {
-    return this.MODEL_PROFILES[this.profileId] || this.MODEL_PROFILES.fast;
+    return this.MODEL_PROFILES[this._isProfileId(this.profileId) ? this.profileId : "fast"];
   },
 
   async loadPreference() {
@@ -62,14 +66,15 @@ const LocalAI = {
     this._selecting = true;
     try {
       const saved = await chrome.storage.local.get(this.PROFILE_KEY);
-      this.profileId = this.MODEL_PROFILES[saved[this.PROFILE_KEY]] ? saved[this.PROFILE_KEY] : "fast";
+      const profileId = saved?.[this.PROFILE_KEY];
+      this.profileId = this._isProfileId(profileId) ? profileId : "fast";
       this.MODEL_ID = this.profile().id;
       return this.profile();
     } finally { this._selecting = false; }
   },
 
   async selectProfile(profileId) {
-    if (!this.MODEL_PROFILES[profileId]) throw new Error("Unknown local model profile.");
+    if (!this._isProfileId(profileId)) throw new Error("Unknown local model profile.");
     if (this._selecting) throw new Error("A model profile operation is in progress. Wait for it to finish.");
     if (this._engine || this._loading || this._unloading) throw new Error("Unload the current model before switching profiles.");
     this._selecting = true;

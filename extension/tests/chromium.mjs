@@ -524,6 +524,21 @@ try{
      await page.locator('#close-settings').click();
    }
  });
+ await check('Malformed stored model preferences safely restore the actual Settings selector without loading a model',async()=>{
+   const result=await page.evaluate(async()=>{
+     const key=LocalAI.PROFILE_KEY,saved=await chrome.storage.local.get(key),oldId=LocalAI.profileId,oldModel=LocalAI.MODEL_ID;
+     const outcomes=[];
+     try{
+       for(const value of ['constructor','toString','__proto__',['math'],null,{},42]){
+         await chrome.storage.local.set({[key]:value});await wireLocalAI();
+         outcomes.push({fallback:LocalAI.profileId==='fast'&&LocalAI.MODEL_ID===LocalAI.MODEL_PROFILES.fast.id,selector:document.querySelector('#local-ai-profile').value,noModel:LocalAI._engine===null&&!LocalAI._loading});
+       }
+       return outcomes;
+     }finally{if(Object.hasOwn(saved,key))await chrome.storage.local.set(saved);else await chrome.storage.local.remove(key);LocalAI.profileId=oldId;LocalAI.MODEL_ID=oldModel;await wireLocalAI();}
+   });
+   assert.equal(result.length,7);for(const outcome of result){assert.equal(outcome.fallback,true);assert.equal(outcome.selector,'fast');assert.equal(outcome.noModel,true);}
+   return {syntheticInvalidPreferences:7,actualStorageAndSettings:true,outcomes:result};
+ });
  await check('Cancelling while synthetic cases load prevents later model requests',async()=>{
    const result=await page.evaluate(async()=>{
      const oldEngine=LocalAI._engine,oldFetch=window.fetch;
