@@ -418,25 +418,47 @@ const Bookmarks = {
     return Promise.resolve(request).then(value=>typeof value==='object'&&value?value:{granted:Boolean(value)},error=>({granted:false,error:String(error?.message||error)}));
   },
 
+  isSensitiveMetadataUrl(rawUrl) {
+    try {
+      const url = rawUrl instanceof URL ? rawUrl : new URL(rawUrl);
+      const sensitiveKey = /^(?:access_?token|auth(?:orization)?|code|confirm(?:ation)?(?:_?token)?|credential|jwt|key|magic(?:_?token)?|nonce|oauth(?:_?token)?|password|recover(?:y)?(?:_?token)?|reset(?:_?token)?|secret|session(?:id|_?token)?|sig(?:nature)?|state|ticket|token|unsubscribe(?:_?token)?|verify(?:_?token)?)$/i;
+      const sensitiveAction = /^(?:activate|authorize|confirm|delete|disable|invite|magic[-_ ]?login|recover|remove|reset|revoke|sign[-_ ]?in|unsubscribe|verify)$/i;
+      for (const [key, value] of url.searchParams) {
+        if (sensitiveKey.test(key) || (/^(?:action|intent|mode|operation|task|type)$/i.test(key) && sensitiveAction.test(value))) return true;
+      }
+      let path = url.pathname;
+      try { path = decodeURIComponent(path); } catch {}
+      const segments = path.toLowerCase().split(/[/.;_-]+/).filter(Boolean);
+      return segments.some(segment => /^(?:activate|auth|authorize|confirm|delete|disable|forgot|invite|magiclink|recover|recovery|remove|reset|revoke|signin|unsubscribe|verify)$/.test(segment));
+    } catch { return true; }
+  },
+
   evidenceEndpoints(rawUrl) {
     try {
       const url = new URL(rawUrl);
       if (!/^https?:$/.test(url.protocol)) return [];
       const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
       if(url.username||url.password)return [];
-      const isPrivate = !host.includes(".") || /\.(internal|lan|home|corp|intranet)$/.test(host) || /\.\d+$/.test(host) || host === "localhost" || host === "::1" || host.endsWith(".local") || host.endsWith(".localhost") || host.includes(":")
+      const isPrivate = !host.includes(".") || /\.(internal|lan|home|corp|intranet|test|invalid)$/.test(host) || /\.\d+$/.test(host) || host === "localhost" || host === "::1" || host.endsWith(".local") || host.endsWith(".localhost") || /(?:^|\.)(?:localtest\.me|lvh\.me|nip\.io|sslip\.io)$/.test(host) || host.includes(":")
         || /^169\.254\./.test(host) || /^0\./.test(host)
         || /^127\./.test(host) || /^10\./.test(host) || /^192\.168\./.test(host)
         || /^172\.(1[6-9]|2\d|3[01])\./.test(host);
       if (isPrivate) return [];
       const endpoints = [];
+      // Even a credential-omitted GET can consume a reset/unsubscribe token or
+      // trigger an action. Those URLs never leave the device for enrichment.
+      if (this.isSensitiveMetadataUrl(url)) return endpoints;
       if (["youtube.com", "www.youtube.com", "youtu.be"].includes(host)) {
         endpoints.push(`https://www.youtube.com/oembed?format=json&url=${encodeURIComponent(url.href)}`);
       }
       if (["tiktok.com", "www.tiktok.com"].includes(host)) {
         endpoints.push(`https://www.tiktok.com/oembed?url=${encodeURIComponent(url.href)}`);
       }
-      endpoints.push(url.href);
+      // Do not GET an arbitrary saved URL just because broad host permission
+      // exists. Even credential-omitted reads can consume one-time actions,
+      // hit DNS-rebound private services, or disclose a secret URL. Generic
+      // pages remain on local title/URL evidence until a per-page capture path
+      // can prove the exact document was explicitly authorized.
       return endpoints;
     } catch { return []; }
   },
@@ -841,7 +863,7 @@ const Bookmarks = {
     const access = this.permissionResult(permission);
     return this.runExclusive(scopeParentId ? "Inbox sort" : "Full sort", async()=>{
       const result=await this.applySort(scopeParentId);
-      if(!scopeParentId&&result?.uncertain>0&&!result.failed){
+      if(result?.uncertain>0&&!result.failed){
         const outcome=await access;if(outcome.granted)return this.runEvidencePass({pendingOnly:true});
         if(outcome.error)this.log(`Page-reading permission could not be requested: ${outcome.error}. Retry from the Resolve button.`);
         this.log("Page evidence is unavailable without your permission. Title matches were sorted; the remaining links stay in place. Click Resolve with page evidence to grant access.");
@@ -896,12 +918,12 @@ const Bookmarks = {
     return { reviewed:plan.length, moved:moves.length - released, released, uncertain:uncertain.length, failed };
   },
 
-  async sortInboxOnly() {
+  async sortInboxOnly(permission) {
     if (this.busy) return this.runExclusive("Inbox sort", async () => {});
     const { barId } = await this.getAllBookmarks();
     const inbox = await this.findInboxFolder(barId);
     if (!inbox) { this.log("No Inbox folder exists, so there is nothing to sort."); return; }
-    return this.sortAll(inbox.id);
+    return this.sortAll(inbox.id, permission);
   },
 
   async applyCorrection(bookmarkId, pathArr, rowDecision) {
@@ -1063,3 +1085,4 @@ const Bookmarks = {
     this.setBusy(false);
   },
 };
+

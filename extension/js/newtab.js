@@ -1395,10 +1395,11 @@ function wireTaskInput() {
 function wireBookmarkSorter() {
   const invoke = async method => {
     // Chrome requires permissions.request during the click, before any await.
-    const permission = ["sortAll","refineUncategorized"].includes(method)
+    const permission = ["sortAll","sortInboxOnly","refineUncategorized"].includes(method)
       ? chrome.permissions.request({origins:["http://*/*","https://*/*"]}).then(granted=>({granted}),error=>({granted:false,error:String(error?.message||error)})) : null;
     if (!(await LazyFeatures.ensure("bookmarks-flyout"))) return;
     if(method==="sortAll")await Bookmarks.sortAll(undefined,permission);
+    else if(method==="sortInboxOnly")await Bookmarks.sortInboxOnly(permission);
     else if(method==="refineUncategorized")await Bookmarks.refineUncategorized({},permission);
     else await Bookmarks[method]();
   };
@@ -1706,3 +1707,4 @@ async function bootstrap() {
 
 if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", bootstrap, { once: true });
 else bootstrap();
+
