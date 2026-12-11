@@ -66,6 +66,7 @@ for (const [buttonId, method] of [
   const run = await exercise();
   const pending = run.elements.get(buttonId).onclick();
   assert.deepEqual(run.events.map(event => event[0]), ['permission', 'ensure'], `${method} must request permission before the first await`);
+  assert.deepEqual(Array.from(run.events[0][1].origins), ['https://www.youtube.com/*', 'https://www.tiktok.com/*'], `${method} must request only bounded metadata providers`);
   run.resolvePermission();
   await pending;
   assert.equal(run.events.filter(event => event[0] === 'permission').length, 1, `${method} must request once`);

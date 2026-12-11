@@ -368,7 +368,7 @@ async function sortAutomaticBookmark(entry) {
   let cacheKey;try{const u=new URL(bm.url);if(!/^#!?\//.test(u.hash))u.hash='';cacheKey='url:'+u.href;}catch{}
   const cached=cacheKey&&saved.hq_bookmark_evidence_v1?.[cacheKey];
   const evidenceAge=Date.now()-cached?.at;
-  const evidence=cached?.schema===2&&cached.resourceKey===cacheKey&&typeof cached.text==='string'&&Number.isFinite(evidenceAge)&&evidenceAge>=0&&evidenceAge<7*86400000?cached.text.slice(0,2400):'';
+  const evidence=cached?.schema===2&&cached.source==='bounded-provider'&&cached.resourceKey===cacheKey&&typeof cached.text==='string'&&Number.isFinite(evidenceAge)&&evidenceAge>=0&&evidenceAge<7*86400000?cached.text.slice(0,2400):'';
   const result=Classifier.classify({...bm,title:[bm.title,evidence].filter(Boolean).join(' ')},saved.hq_learned_domains||{},await scanLegitFolders(barId));
   const path=Classifier.normalizePath(result.path,{allowOperational:false});
   if(path&&result.confidence==='high'){
@@ -645,3 +645,4 @@ chrome.runtime.onMessageExternal.addListener((message,sender,respond)=>{
   DashboardBridge.handle(message,sender).then(respond).catch(error=>respond({ok:false,error:String(error?.message||error)}));
   return true;
 });
+

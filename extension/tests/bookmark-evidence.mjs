@@ -20,23 +20,23 @@ function fixture() {
   return {book:vm.runInContext('Bookmarks',ctx),data,add,ctx,reads:()=>reads};
 }
 
-test('hash-router resources never share page evidence or reuse old shell evidence',async()=>{
+test('generic hash-router resources stay on local evidence and never reuse old shell evidence',async()=>{
   const {book,data}=fixture();
   data[book.EVIDENCE_KEY]={'url:https://example.org/':{text:'Old shared shell',at:Date.now()}};
   const seen=[];
   book.readPageContext=async url=>{seen.push(url);return url.endsWith('/math')?'Calculus lesson':'Guitar music';};
-  assert.equal(await book.fetchPageContext('https://example.org/#/math'),'Calculus lesson');
-  assert.equal(await book.fetchPageContext('https://example.org/#/music'),'Guitar music');
-  assert.equal(await book.fetchPageContext('https://example.org/#/math'),'Calculus lesson');
-  assert.equal(seen.length,2);
+  assert.equal(await book.fetchPageContext('https://example.org/#/math'),'');
+  assert.equal(await book.fetchPageContext('https://example.org/#/music'),'');
+  assert.equal(await book.fetchPageContext('https://example.org/#/math'),'');
+  assert.equal(seen.length,0);
 });
 
-test('ordinary document anchors reuse evidence for the same page',async()=>{
+test('ordinary generic document anchors do not trigger page reads',async()=>{
   const {book}=fixture();let reads=0;
   book.readPageContext=async()=>{reads++;return 'Chemistry chapter';};
-  assert.equal(await book.fetchPageContext('https://example.org/lesson#one'),'Chemistry chapter');
-  assert.equal(await book.fetchPageContext('https://example.org/lesson#two'),'Chemistry chapter');
-  assert.equal(reads,1);
+  assert.equal(await book.fetchPageContext('https://example.org/lesson#one'),'');
+  assert.equal(await book.fetchPageContext('https://example.org/lesson#two'),'');
+  assert.equal(reads,0);
 });
 
 test('static fetch cannot claim evidence for hash-router content',async()=>{
@@ -264,3 +264,4 @@ test('Deep Review partial-batch failure does not requeue completed model moves a
   assert.deepEqual(Array.from(f.calls.pending,item=>item.bm.id),['1','2','3','4','5']);
   assert.deepEqual(f.calls.commits,[f.calls.moves]);assert.equal(result.moved,8);assert.equal(result.uncertain,5);
 });
+

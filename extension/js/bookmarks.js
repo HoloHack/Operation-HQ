@@ -409,7 +409,7 @@ const Bookmarks = {
   },
 
   async ensureContentPermission() {
-    const origins = ["http://*/*", "https://*/*"];
+    const origins = ["https://www.youtube.com/*", "https://www.tiktok.com/*"];
     try{return await chrome.permissions.request({ origins });}catch(error){if(await chrome.permissions.contains({origins}))return true;throw error;}
   },
 
@@ -465,9 +465,10 @@ const Bookmarks = {
 
   async fetchPageContext(url) {
     let key;try{const parsed=new URL(url);if(!/^#!?\//.test(parsed.hash))parsed.hash="";key="url:"+parsed.href;}catch{return "";}
-    try{const cache=(await chrome.storage.local.get(this.EVIDENCE_KEY))[this.EVIDENCE_KEY]||{},entry=cache[key],age=Date.now()-entry?.at;if(entry?.schema===2&&entry.resourceKey===key&&typeof entry.text==='string'&&entry.text&&Number.isFinite(age)&&age>=0&&age<7*86400000)return entry.text.slice(0,3000);}catch{}
+    const endpoints=this.evidenceEndpoints(url);if(!endpoints.length)return "";
+    try{const cache=(await chrome.storage.local.get(this.EVIDENCE_KEY))[this.EVIDENCE_KEY]||{},entry=cache[key],age=Date.now()-entry?.at;if(entry?.schema===2&&entry.source==='bounded-provider'&&entry.resourceKey===key&&typeof entry.text==='string'&&entry.text&&Number.isFinite(age)&&age>=0&&age<7*86400000)return entry.text.slice(0,3000);}catch{}
     const text=await this.readPageContext(url);
-    if(text){try{await (this._evidenceWrite=(this._evidenceWrite||Promise.resolve()).catch(()=>{}).then(async()=>{const cache=(await chrome.storage.local.get(this.EVIDENCE_KEY))[this.EVIDENCE_KEY]||{};cache[key]={schema:2,resourceKey:key,text,at:Date.now()};const entries=Object.entries(cache).sort((a,b)=>b[1].at-a[1].at).slice(0,600);await chrome.storage.local.set({[this.EVIDENCE_KEY]:Object.fromEntries(entries)});}));}catch{}}
+    if(text){try{await (this._evidenceWrite=(this._evidenceWrite||Promise.resolve()).catch(()=>{}).then(async()=>{const cache=(await chrome.storage.local.get(this.EVIDENCE_KEY))[this.EVIDENCE_KEY]||{};cache[key]={schema:2,source:'bounded-provider',resourceKey:key,text,at:Date.now()};const entries=Object.entries(cache).sort((a,b)=>b[1].at-a[1].at).slice(0,600);await chrome.storage.local.set({[this.EVIDENCE_KEY]:Object.fromEntries(entries)});}));}catch{}}
     return text;
   },
 
@@ -542,7 +543,7 @@ const Bookmarks = {
     });
   },
 
-  async runEvidencePass({pendingOnly=false}={}) {
+  async runEvidencePass({pendingOnly=false,mergeTransactionId=null,transactionKind='deep-topic-review'}={}) {
       const { barId, nodes } = await this.getAllBookmarks();
       const bookmarks = await this.collectEvidenceCandidates(barId, nodes, { pendingOnly });
       if (!bookmarks.length) { this.log("No ambiguous bookmarks need a deep review.", true); return; }
@@ -620,7 +621,7 @@ const Bookmarks = {
         stillUncertain = remaining;
       }
       const released = await this.releaseLegacyHoldingBookmarks(stillUncertain, barId, moves);
-      await this.commitTransaction("deep-topic-review", moves);
+      await this.commitTransaction(transactionKind, moves, {mergeWithId:mergeTransactionId});
       const removed = await this.cleanupManagedEmptyFolders(barId);
       await this.mergeDecisions(stillUncertain, resolvedIds);
       const retired = await this.cleanupLegacyHoldingFolders(barId);
@@ -788,13 +789,16 @@ const Bookmarks = {
     return pending?.moves?.length ? [...stack.filter(item => item.id !== pending.id), { ...pending, pendingRecovery:true }] : stack;
   },
 
-  async commitTransaction(kind, moves) {
+  async commitTransaction(kind, moves, {mergeWithId=null}={}) {
     if (!moves.length) return null;
     if (this.journalFailed) throw new Error("Recovery storage failed. Review interrupted moves before committing another sort.");
     const stack = await this.readUndoStack();
     if (stack.some(transaction => transaction.pendingRecovery && transaction.moves.some(move => move.phase !== "applied"))) throw new Error("Unverified move intent remains. Review recovery before committing the sort.");
-    const transaction = { id: this.pendingTransaction?.id || crypto.randomUUID(), kind, createdAt: Date.now(), moves };
-    await chrome.storage.local.set({ [this.UNDO_KEY]: [...stack.filter(item => item.id !== transaction.id), transaction].slice(-8), [this.JOURNAL_KEY]: null, hq_bookmark_undo: [] });
+    const mergeTarget=mergeWithId&&stack.find(item=>item.id===mergeWithId&&!item.pendingRecovery);
+    const transaction = mergeTarget
+      ? { id:mergeTarget.id, kind, createdAt:mergeTarget.createdAt, moves:[...(mergeTarget.moves||[]),...moves] }
+      : { id: this.pendingTransaction?.id || crypto.randomUUID(), kind, createdAt: Date.now(), moves };
+    await chrome.storage.local.set({ [this.UNDO_KEY]: [...stack.filter(item => item.id !== transaction.id&&item.id !== this.pendingTransaction?.id), transaction].slice(-8), [this.JOURNAL_KEY]: null, hq_bookmark_undo: [] });
     this.pendingTransaction = null;
     return transaction;
   },
@@ -864,7 +868,7 @@ const Bookmarks = {
     return this.runExclusive(scopeParentId ? "Inbox sort" : "Full sort", async()=>{
       const result=await this.applySort(scopeParentId);
       if(result?.uncertain>0&&!result.failed){
-        const outcome=await access;if(outcome.granted)return this.runEvidencePass({pendingOnly:true});
+        const outcome=await access;if(outcome.granted)return this.runEvidencePass({pendingOnly:true,mergeTransactionId:result.transactionId,transactionKind:scopeParentId?'inbox-sort':'full-sort'});
         if(outcome.error)this.log(`Page-reading permission could not be requested: ${outcome.error}. Retry from the Resolve button.`);
         this.log("Page evidence is unavailable without your permission. Title matches were sorted; the remaining links stay in place. Click Resolve with page evidence to grant access.");
       }
@@ -903,7 +907,7 @@ const Bookmarks = {
       this.setProgress(index + 1, total);
     }
     const released = await this.releaseLegacyHoldingBookmarks(uncertain, barId, moves);
-    await this.commitTransaction(scopeParentId ? "inbox-sort" : "full-sort", moves);
+    const transaction=await this.commitTransaction(scopeParentId ? "inbox-sort" : "full-sort", moves);
     const removed = await this.cleanupManagedEmptyFolders(barId);
     await this.mergeDecisions(uncertain, plan.filter(item => !item.needsDecision).map(item => item.bm.id));
     const retired = await this.cleanupLegacyHoldingFolders(barId);
@@ -915,7 +919,7 @@ const Bookmarks = {
     if (uncertain.length) this.log(`No uncertain bookmark was assigned a guessed category${released ? "; legacy-held links now sit neutrally on the Bookmark Bar" : ""}. Confirm the remaining destinations below; each decision teaches only that exact saved page.`);
     this.setProgress(Math.max(0, total - uncertain.length - failed), total, uncertain.length === 0 && failed === 0);
     await this.refreshInboxCount();
-    return { reviewed:plan.length, moved:moves.length - released, released, uncertain:uncertain.length, failed };
+    return { reviewed:plan.length, moved:moves.length - released, released, uncertain:uncertain.length, failed, transactionId:transaction?.id||null };
   },
 
   async sortInboxOnly(permission) {
