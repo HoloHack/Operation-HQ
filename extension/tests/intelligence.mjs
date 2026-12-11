@@ -11,6 +11,7 @@ vm.runInContext(nexusSource, context, { filename:"nexus.js" });
 const NexusUnit = vm.runInContext("Nexus", context);
 const scheduleSource = fs.readFileSync(new URL("../js/schedule.js", import.meta.url), "utf8");
 vm.runInContext(scheduleSource, context, { filename:"schedule.js" });
+vm.runInContext(fs.readFileSync(new URL("../js/focused-planning.js", import.meta.url), "utf8"), context, { filename:"focused-planning.js" });
 const ScheduleUnit = vm.runInContext("Schedule", context);
 
 const plan = Engine.parse("Reschedule my work so Maths chapters 3 to 7 are the priority by 2026-09-18 for 40 minutes");

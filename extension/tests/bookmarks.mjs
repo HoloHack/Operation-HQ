@@ -60,13 +60,13 @@ const chrome = {
   },
 };
 
-const context = vm.createContext({ navigator, chrome, URL, Set, Map, AbortController, DOMParser: class {}, fetch, crypto: webcrypto, console, setTimeout, clearTimeout });
+const context = vm.createContext({ navigator, chrome, URL, Set, Map, AbortController, DOMParser: class {}, fetch, crypto: webcrypto, TextEncoder, console, setTimeout, clearTimeout });
 vm.runInContext(source("classifier.js"), context, { filename: "classifier.js" });
 vm.runInContext(source("bookmarks.js"), context, { filename: "bookmarks.js" });
 const Classifier = vm.runInContext("Classifier", context);
 const Bookmarks = vm.runInContext("Bookmarks", context);
 assert.equal(Bookmarks.evidenceEndpoints("http://127.0.0.1/private").length, 0, "Private-network pages must not be fetched for classification");
-assert.equal(Bookmarks.evidenceEndpoints("https://youtube.com/watch?v=evidence").length, 2, "YouTube should use its metadata endpoint before the full page");
+assert.equal(Bookmarks.evidenceEndpoints("https://youtube.com/watch?v=evidence").length, 1, "YouTube should use only its bounded metadata endpoint");
 
 // Invalid historical learning cannot escape the curated taxonomy.
 const unsafeBookmark = { title: "Watch this", url: "https://youtube.com/watch?v=unsafe" };
@@ -215,3 +215,4 @@ resetTree();for(const key of Object.keys(storage))delete storage[key];Bookmarks.
 add({id:'old-choice',parentId:'1',title:'Every Chess Tip - Explained',url:'https://youtube.com/watch?v=audit-example'});
 storage.hq_learned_domains={[Classifier.fingerprint(nodes.get('old-choice'))]:['Reading & Articles','Saved Reading']};
 const checked=await Bookmarks.auditSavedDecisions();assert.equal(checked.conflicts,1);assert.equal(nodes.get('old-choice').parentId,'1');assert.deepEqual(Array.from(Bookmarks.decisionItems[0].suggestedPath),['Gaming & Roblox Dev','Chess']);assert.deepEqual(storage.hq_learned_domains[Classifier.fingerprint(nodes.get('old-choice'))],['Reading & Articles','Saved Reading']);
+

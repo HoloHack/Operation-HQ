@@ -280,7 +280,7 @@ const Nexus = {
         if (canDraftSchedule) {
           try {
             const draft = await Schedule.buildFocusedPlan({ title:label, subject:parsed.subject.label, chapters:parsed.chapters, deadline:parsed.deadline.key, minutes:duration });
-            scheduleMessage = draft.length
+            scheduleMessage = typeof Schedule.focusPlanMessage === "function" ? Schedule.focusPlanMessage() : draft.length
               ? `${draft.length} exact chapter block${draft.length === 1 ? " is" : "s are"} waiting in Schedule for review.`
               : "No genuine flexible block was available before the deadline, so no calendar change was proposed.";
           } catch (error) {
